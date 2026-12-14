@@ -1,37 +1,34 @@
-# v0.2.2 — adversarial native integration testing
+# v0.2.3 — native arithmetic boundaries and overlapping calls
 
-Target Unyt v1.0.3 / rave_engine 0.16.0.
+Target: Unyt v1.0.3, rave_engine 0.16.0, ZFuel 0.9.1.
 
-## Verified baseline (v0.2.1)
+## Known passing baseline
 
-The user ran the targeted native lifecycle test against commit `823e07d8e6b99855792dbeb1097ddc9637d85d5f` on 2026-12-14. Nextest run ID `9265960a-81a8-4f97-bbd5-1f5b96ae9d94`: **1 passed, 0 failed, 79 skipped**, 222.820 seconds. This is user-reported execution output, not a CI run or independent reproduction. The lifecycle covered valid opening, exact accrual, cancellation and refund, precision-sensitive funding, fractional collection, and rejection of invalid inputs. Preserve that branch as the known passing baseline.
+The user supplied native Nextest results from 2026-12-14:
 
-## Changes on v0.2.2
+- v0.2.1: code/test commit 823e07d8e6b99855792dbeb1097ddc9637d85d5f; run 9265960a-81a8-4f97-bbd5-1f5b96ae9d94, 1 passed, 0 failed, 79 skipped, 222.820 seconds.
+- v0.2.2: code/test commit 140585fbe92bf335483a659bd8099a0da96cc3a2; run 1b24391c-6e3e-4a2a-bdc7-c7e849492ca4, 1 passed, 0 failed, 79 skipped, 225.706 seconds. Documented in baseline commit db308a2029fdb8f6b2625b1b841df0385e2ebf44.
 
-The Rhai implementation, schemas and example configurations are unchanged. Extend the existing single full-arc fixture to avoid starting a second five-conductor network. Test the following:
+These are supplied test results, not independently reproduced or full-suite passes.
 
-- Non-payer cancellation must be refused by role validation; non-executor opening with a real parked transaction explicitly supplied must fail. Original deposits remain live, then the authorized opening succeeds.
-- Duplicate beneficiary and payer refund receipts must fail, with exact ledger assertions confirming no additional credit.
-- Two separate valid pending cancellation links and one false cancellation link must yield one terminal settlement. Check that valid requests are consumed, false request removed, and aggregate payouts conserved. This is a multiple-pending-link test, not a concurrent execution/fork test.
-- A cancellation submitted before opening remains parked; a selected replay of the original consumed funding must not reopen or increase escrow. Additional fresh exact-total funding must remain parked, even after the valid cancellation settles. Verify payer ledger accounts for the extra parked amount.
-- Excessive duration and zero rate fail at their explicit guards before attempting funding.
+## New v0.2.3 cases (pending native run)
 
-Some API refusal checks intentionally assert failure and independently verify balances/standing rather than assume a particular error string. These are tests of the normal coordinator API, not handcrafted invalid DHT actions.
+The template, Rhai script, schemas and Python tests remain byte-identical to v0.2.2. The same five-conductor full-arc fixture retains the earlier lifecycle and adversarial assertions and adds:
 
-## Observed v0.2.2 result
+1. Three additional settlements at fixed variable delays (1, 3, 2 seconds). Compute expected cumulative entitlement from committed timestamps, verify each prior-RAVE source, lock, payout and collected ledger. Reconcile cancellation against all preceding settlements.
+2. Overlapping cancellation settlement calls, natural-completion calls, refund collection calls, and fractional-payment collection calls. Each pair uses tokio::join! against the same agent's coordinator API and requires exactly one success. Check final status, conservation, link standing, terminal refusal and ledger amounts. A failure of both calls also fails the test. Log the refused call's error for diagnosis.
+3. Exact positive ZFuel ceiling 9223372036854.775807, one micro-unit beyond it, and multiplication of the ceiling by two. Source: https://github.com/zo-el/zfuel/blob/v0.9.1/src/fuel.rs (MAXVALUE = i64::MAX, DENOMINATOR = 1_000_000); native host checked arithmetic in Unyt v1.0.3 crates/rave_engine/src/rhai_engine/rhai_functions/parsers.rs. Assert native Rust parsing of the ceiling and above-ceiling, then actual Rhai refusal at the appropriate funding, parsing or addition guard. The ceiling is deliberately NOT funded; this does not prove a transaction of that size settles on the ledger.
+4. Inclusive ten-year bound: one funded 315360000-second period of one unit, reject early payout, cancel, receive full refund, reconcile payer ledger. The v0.2.2 excessive-duration and zero-rate refusals remain.
+5. Final payer ledger reconciliation includes every intentionally rejected/parked deposit and both fractional and whole-unit payments.
 
-User-reported native test output on 2026-12-14, following installation of test changes from commit `140585fbe92bf335483a659bd8099a0da96cc3a2`. Nextest run ID `1b24391c-6e3e-4a2a-bdc7-c7e849492ca4`: **1 passed, 0 failed, 79 skipped**, 225.706 seconds. All five adversarial progress markers were printed and the lifecycle test completed successfully. No retries were configured. The log included a transient SQLite database-locked error during initialization and TLS/consistency warnings; none prevented this run from passing. This is supplied execution evidence, not an independently reproduced run or full-suite result.
+The overlapping-call tests do not guarantee that the conductor's internal operations overlap at a particular instruction; coordinator scheduling can serialize calls. They do not prove resistance to forged DHT actions, forks or separate malicious executors. The variable-interval test is reproducible rather than randomized. A large consumed-link batch benchmark, broader randomized native sequences, direct integrity-validation attacks, restart/migration, rejected-deposit recovery and authoritative monetary-type checks are still outstanding.
 
 ## Run
 
-Copy the updated Rust file into the pinned Unyt v1.0.3 checkout, with the existing template and module declaration installed. From the Nix shell:
+Copy the updated Rust test into the existing pinned Unyt v1.0.3 checkout. Keep the already installed template and module declaration. Reuse disk-backed TMPDIR and CARGO_TARGET_DIR on memory-constrained machines.
 
 ```bash
 cargo nextest run --package sweettest --retries 0 --no-capture -E 'test(/continuous_payment_stream_lifecycle_full_arc/)'
 ```
 
-On memory-constrained hosts preserve the existing disk-backed CARGO_TARGET_DIR and TMPDIR; use one test at a time. The observed user-run result is recorded above. Independent reproduction and the remaining suite are outstanding.
-
-## Not yet covered
-
-Direct forged RAVE/receipt integrity validation, true concurrent executor races, arithmetic overflow at ZFuel's exact maximum, long randomized native settlement sequences, executor restart, migration, recovery of rejected deposits, and authoritative unit type verification. No production certification. Cancellation remains execution-time based and depends on one authorized executor.
+This branch is source-reviewed only. No v0.2.3 compilation or native execution has been performed here. Do not use real funds on the basis of these prototype tests.

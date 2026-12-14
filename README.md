@@ -16,3 +16,7 @@ The code is based on the supplied consolidated review, not a new audit of all Un
 ## v0.2.2 adversarial test branch
 
 The v0.2.1 native lifecycle passed on 2026-12-14. This branch preserves the tested Rhai and configuration and expands the native test in the same fixture. The new cases are unrun; see VALIDATION.md for scope, observed baseline and remaining risks.
+
+## v0.2.3 boundary and overlapping-call test branch
+
+The v0.2.2 adversarial native test passed on 2026-12-14. This branch retains the exact tested template and expands the same native fixture with arithmetic range, repeated settlement, inclusive duration and overlapping-call tests. New assertions await native execution. See VALIDATION.md.

@@ -1,4 +1,4 @@
-//! Lifecycle and adversarial integration tests for Unyt v1.0.3 (rave_engine 0.16.0).
+//! Lifecycle, adversarial, arithmetic-boundary and overlapping-call tests for Unyt v1.0.3 (rave_engine 0.16.0).
 //! Run with a real conductor in Full arc mode; no mocked clock or float amounts.
 //! The fixture uses the public library loader but instantiates agreements explicitly,
 //! since example_agreement_rules_*.json files are intentionally not loaded live.
@@ -117,11 +117,25 @@ fn assert_refused<T>(result: Result<T>, expected: &str) {
     }
 }
 
+// Two overlapping calls against the same conductor: exactly one must return
+// success for a terminal transition or receipt. No spawned Send tasks: the
+// Sweettest fixture owns Rc topology and both futures are polled by join!.
+fn exactly_one_success<T>(first: Result<T>, second: Result<T>, context: &str) -> T {
+    match (first, second) {
+        (Ok(value), Err(error)) | (Err(error), Ok(value)) => {
+            println!("RACE: {context}: one accepted, one refused: {error:#}");
+            value
+        }
+        (Ok(_), Ok(_)) => panic!("RACE: {context}: both calls succeeded"),
+        (Err(first), Err(second)) => panic!("RACE: {context}: neither call succeeded: {first:#}; {second:#}"),
+    }
+}
+
 fn value(rave: &RAVE, key: &str) -> Value {
     rave.output.computed_values.as_ref().expect("computed values")[key].clone()
 }
 
-// All test payments use whole units. Parse their canonical decimal string exactly,
+// Whole-unit assertions parse canonical decimal strings exactly,
 // refusing a nonzero fractional part (no floats, including in the assertions).
 fn whole(text: &str) -> i64 {
     let (integer, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -220,7 +234,7 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (claimed, claim_hash) = run(executor, &ea, &global).await?;
     env.await_consistency().await?;
-    let elapsed = (claimed.executed_timestamp.as_micros() - opened.executed_timestamp.as_micros()) / 1_000_000;
+    let mut elapsed = (claimed.executed_timestamp.as_micros() - opened.executed_timestamp.as_micros()) / 1_000_000;
     assert!(elapsed > 0 && elapsed < term, "test environment exceeded stream term");
     assert_eq!(value(&claimed, "paid_periods"), json!(elapsed));
     assert_eq!(paid(&claimed, &beneficiary_key), elapsed);
@@ -237,6 +251,30 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     env.await_consistency().await?;
     beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, elapsed_text.as_str())], vec![], vec![], vec![]));
 
+    // A reproducible variable-interval sequence on the same lock. Never use
+    // an assumed sleep length as the entitlement; conductor timestamps are
+    // the accounting inputs. Each actual receipt must match the ledger.
+    println!("BOUNDARY: repeated settlements with variable intervals");
+    let mut previous_hash = claim_hash.clone();
+    for delay in [1u64, 3, 2] {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let (next, next_hash) = run(executor, &ea, &global).await?;
+        env.await_consistency().await?;
+        let cumulative = (next.executed_timestamp.as_micros() - opened.executed_timestamp.as_micros()) / 1_000_000;
+        assert!(cumulative > elapsed && cumulative < term, "stream exceeded test term or failed to advance");
+        assert_eq!(value(&next, "paid_periods"), json!(cumulative));
+        assert_eq!(paid(&next, &beneficiary_key), cumulative - elapsed);
+        assert_eq!(amount(&next, "total_paid"), cumulative);
+        assert_eq!(locked(&next), term - cumulative);
+        assert_eq!(next.output.get_unique_sources(), vec![previous_hash]);
+        beneficiary.create_receipt_from_rave(&next_hash).await?;
+        env.await_consistency().await?;
+        let cumulative_text = cumulative.to_string();
+        beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, cumulative_text.as_str())], vec![], vec![], vec![]));
+        previous_hash = next_hash;
+        elapsed = cumulative;
+    }
+
     // 4. Multiple pending valid requests plus a false request must settle once.
     println!("ADVERSARIAL: multiple cancellation links and false cancellation");
     let cancel_one = park_cancel(payer, &ea, true).await?;
@@ -252,7 +290,8 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     assert_eq!(paid(&closed, &beneficiary_key), total_earned - elapsed);
     assert_eq!(paid(&closed, &payer_key), term - total_earned);
     assert_eq!(amount(&closed, "total_paid"), total_earned);
-    assert_eq!(paid(&claimed, &beneficiary_key) + paid(&closed, &beneficiary_key) + paid(&closed, &payer_key), term);
+    assert_eq!(elapsed + paid(&closed, &beneficiary_key) + paid(&closed, &payer_key), term);
+    assert_eq!(closed.output.get_unique_sources(), vec![previous_hash]);
     if total_earned > elapsed { beneficiary.create_receipt_from_rave(&close_hash).await?; }
     payer.create_receipt_from_rave(&close_hash).await?;
     env.await_consistency().await?;
@@ -294,13 +333,23 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     assert_parked(payer, &extra).await?;
     assert_parked(payer, &premature).await?;
     env.await_consistency().await?;
-    let (sub_close, sub_hash) = run(executor, &subscription, &global).await?;
+    println!("RACE: overlapping cancellation settlement calls");
+    let (first, second) = tokio::join!(
+        run(executor, &subscription, &global),
+        run(executor, &subscription, &global),
+    );
+    let (sub_close, sub_hash) = exactly_one_success(first, second, "cancellation settlement");
     env.await_consistency().await?;
     assert_eq!(value(&sub_close, "status"), json!("cancelled"));
     assert_eq!(paid(&sub_close, &payer_key), 4);
     assert_eq!(paid(&sub_close, &beneficiary_key), 0);
     assert!(sub_close.output.locked.is_none());
-    payer.create_receipt_from_rave(&sub_hash).await?;
+    println!("RACE: overlapping refund receipt calls");
+    let (first, second) = tokio::join!(
+        payer.create_receipt_from_rave(&sub_hash),
+        payer.create_receipt_from_rave(&sub_hash),
+    );
+    exactly_one_success(first, second, "refund receipt");
     env.await_consistency().await?;
     assert_unparked(payer, &premature).await?;
     assert_parked(payer, &extra).await?;
@@ -328,6 +377,55 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     env.await_consistency().await?;
     assert_refused(run(executor, &zero_rate, &global).await, "Rate must be positive");
 
+    // ZFuel v0.9.1 fuel.rs defines MAXVALUE = i64::MAX, DENOMINATOR =
+    // 1_000_000. These checks exercise the actual native parser and checked
+    // addition, not an arbitrary smaller application-level limit.
+    println!("BOUNDARY: exact ZFuel ceiling, parse range and multiplication overflow");
+    const MAX_FUEL: &str = "9223372036854.775807";
+    const ABOVE_MAX: &str = "9223372036854.775808";
+    assert!(ZFuel::from_str(MAX_FUEL).is_ok(), "pinned ZFuel maximum changed");
+    assert!(ZFuel::from_str(ABOVE_MAX).is_err(), "above-maximum amount parsed");
+    let maximum = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "maximum representable rate", 1, 1, MAX_FUEL, "0").await?;
+    env.await_consistency().await?;
+    // Reaching the funding guard proves the amount was accepted through
+    // parsing and scale_fuel. We deliberately do not fund this enormous rate.
+    assert_refused(run(executor, &maximum, &global).await, "Initial exact funding deposit is required");
+    let above_max = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "above maximum rate", 1, 1, ABOVE_MAX, "0").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &above_max, &global).await, "Failed to parse unit a amount");
+    let overflow = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "total arithmetic overflow", 1, 2, MAX_FUEL, "0").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &overflow, &global).await, "Failed to add fuel amounts");
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, payer_after_subscription.as_str())], vec![], vec![], vec![]));
+
+    // Inclusive ten-year boundary: a small, fully funded one-period contract
+    // is valid, with no entitlement yet. Cancel and collect its entire refund.
+    println!("BOUNDARY: exactly 315360000 seconds");
+    let max_duration = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "maximum duration", 315360000, 1, "1", "0").await?;
+    env.await_consistency().await?;
+    let long_funding = fund(payer, &max_duration, "1").await?;
+    env.await_consistency().await?;
+    let (long_open, _) = run(executor, &max_duration, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&long_open), 1);
+    assert_unparked(payer, &long_funding).await?;
+    assert_refused(run(executor, &max_duration, &global).await, "No newly matured periods");
+    park_cancel(payer, &max_duration, true).await?;
+    env.await_consistency().await?;
+    let (long_close, long_hash) = run(executor, &max_duration, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(value(&long_close, "status"), json!("cancelled"));
+    assert_eq!(value(&long_close, "paid_periods"), json!(0));
+    assert_eq!(paid(&long_close, &payer_key), 1);
+    assert!(long_close.output.locked.is_none());
+    payer.create_receipt_from_rave(&long_hash).await?;
+    env.await_consistency().await?;
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, payer_after_subscription.as_str())], vec![], vec![], vec![]));
+
     // 7. A full deposit of 1 cannot prove that 0.5 is representable. The
     // opening must refuse until two exact 0.5 spends prove the quantum.
     // Use a two-second billing interval to exercise successful recurring billing.
@@ -348,7 +446,12 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     assert_unparked(payer, &quantum).await?;
     assert_unparked(payer, &rest).await?;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let (completed, completion_hash) = run(executor, &fractional, &global).await?;
+    println!("RACE: overlapping natural completion calls");
+    let (first, second) = tokio::join!(
+        run(executor, &fractional, &global),
+        run(executor, &fractional, &global),
+    );
+    let (completed, completion_hash) = exactly_one_success(first, second, "natural completion");
     env.await_consistency().await?;
     assert_eq!(value(&completed, "status"), json!("completed"));
     assert_eq!(value(&completed, "paid_periods"), json!(2));
@@ -376,10 +479,20 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let actual = ZFuel::from_str(value(&single_done, "paid_this_run").as_str().expect("string amount"))?;
     assert_eq!(actual, expected_fraction);
     assert!(single_done.output.locked.is_none());
-    beneficiary.create_receipt_from_rave(&single_hash).await?;
+    println!("RACE: overlapping fractional receipt calls");
+    let (first, second) = tokio::join!(
+        beneficiary.create_receipt_from_rave(&single_hash),
+        beneficiary.create_receipt_from_rave(&single_hash),
+    );
+    exactly_one_success(first, second, "fractional receipt");
     env.await_consistency().await?;
     let beneficiary_final = format!("{}.125", total_earned + 1);
     beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, beneficiary_final.as_str())], vec![], vec![], vec![]));
+    // Final payer ledger includes the original 10+7 stray amounts, the
+    // additional 4 parked after subscription opening, the insufficient 1
+    // precision proof, the successfully paid 1, and the fractional 0.125.
+    let payer_final = format!("{}.875", 10000 - 10 - 7 - total_earned - 4 - 2 - 1);
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, payer_final.as_str())], vec![], vec![], vec![]));
 
     Ok(())
 }
