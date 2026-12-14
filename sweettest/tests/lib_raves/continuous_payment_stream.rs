@@ -14,14 +14,16 @@ async fn create_stream(
     title: &str,
     period: i64,
     term: i64,
+    rate: &str,
+    index: &str,
 ) -> Result<ActionHash> {
     // Real keys are injected here; never instantiate the placeholder JSON.
     let input_rules = serde_json::from_value(json!([
         {"name":"payer_spender_allocations", "instruction":{"ProvidedBy":"payer_spender"}},
         {"name":"cancel", "instruction":{"ProvidedBy":"payer_sender"}},
-        {"name":"unyt_index", "instruction":{"Fixed":"0"}},
+        {"name":"unyt_index", "instruction":{"Fixed":index}},
         {"name":"beneficiary", "instruction":{"Fixed":beneficiary}},
-        {"name":"rate", "instruction":{"Fixed":"1"}},
+        {"name":"rate", "instruction":{"Fixed":rate}},
         {"name":"period_seconds", "instruction":{"Fixed":period}},
         {"name":"term_periods", "instruction":{"Fixed":term}},
         {"name":"previous_execution", "instruction":{"Custom":"GetPreviousExecution"}}
@@ -80,6 +82,29 @@ async fn run(executor: &UnytAgent, ea: &ActionHash, global: &ActionHash) -> Resu
     Ok((rave, hash.into()))
 }
 
+async fn assert_parked(agent: &UnytAgent, id: &ActionHashB64) -> Result<()> {
+    let standing = agent.zome_calls().get_parked_link_standing(id.clone().into()).await?.result;
+    assert!(matches!(standing, ParkedLinkStanding::Parked(_)), "expected live parked link {id}, got {standing:?}");
+    Ok(())
+}
+
+async fn assert_unparked(agent: &UnytAgent, id: &ActionHashB64) -> Result<()> {
+    let standing = agent.zome_calls().get_parked_link_standing(id.clone().into()).await?.result;
+    assert!(matches!(standing, ParkedLinkStanding::Unparked), "expected unparked link {id}, got {standing:?}");
+    Ok(())
+}
+
+fn assert_refused(result: Result<(RAVE, ActionHashB64)>, expected: &str) {
+    match result {
+        Ok(_) => panic!("expected refusal containing {expected}"),
+        Err(e) => {
+            let message = format!("{e:#?}");
+            assert!(message.to_lowercase().contains(&expected.to_lowercase()),
+                "expected refusal {expected}, got {message}");
+        }
+    }
+}
+
 fn value(rave: &RAVE, key: &str) -> Value {
     rave.output.computed_values.as_ref().expect("computed values")[key].clone()
 }
@@ -110,13 +135,25 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let mut env = TestEnv::new().await;
     let mut credit = HashMap::new();
     credit.insert("0".to_string(), "100000".to_string());
-    env.setup_test_env(3, ArcMode::Full, Some(credit), None).await?;
+    env.setup_test_env(3, ArcMode::Full, Some(credit), Some(vec![])).await?;
     let payer = &env.agents[0];
     let beneficiary = &env.agents[1];
     let executor = &env.agents[2];
     let beneficiary_key = beneficiary.pubkey.to_string();
     let payer_key = payer.pubkey.to_string();
     let global = env.global_definition.clone().expect("network definition");
+    // A credit limit is not a positive balance. Seed actual funds using the
+    // released direct commitment/accept path. Fees are disabled in this fixture.
+    let seed = executor.create_commitment(CommitmentInput {
+        counterparty: payer.pubkey.clone().into(),
+        amount: UnitMap::from(vec![(0, "-10000")]),
+        note: None,
+        lane_definitions: vec![],
+    }).await?.result;
+    env.await_consistency().await?;
+    payer.create_accept(&seed).await?;
+    env.await_consistency().await?;
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, "10000")], vec![], vec![], vec![]));
     let template = RaveTemplate::load("continuous_payment_stream")?;
     let code_id = payer.create_code_template(CodeTemplate::from(template)).await?.expect();
     env.await_consistency().await?;
@@ -124,19 +161,18 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     // 1. Malformed destination fails before a lock can commit. The funding
     // remains parked; this intentionally does not assert unilateral reclaim.
     let bad = create_stream(payer, &code_id, payer, executor, "not-a-public-key",
-        "stream bad beneficiary", 1, 10).await?;
+        "stream bad beneficiary", 1, 10, "1", "0").await?;
     env.await_consistency().await?;
     let bad_fund = fund(payer, &bad, "10").await?;
     env.await_consistency().await?;
-    assert!(run(executor, &bad, &global).await.is_err(), "bad beneficiary must fail");
-    assert!(payer.get_parked_spend().await?.result.iter().any(|tx| tx.id == bad_fund),
-        "failed opening must not consume the deposit");
+    assert_refused(run(executor, &bad, &global).await, "Invalid agent");
+    assert_parked(payer, &bad_fund).await?;
 
     // 2. Valid opening with a stray wrong-amount spend in the same run.
     // Long term leaves ample time for real network calls in Full arc.
     let term = 3600;
     let ea = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
-        "stream lifecycle", 1, term).await?;
+        "stream lifecycle", 1, term, "1", "0").await?;
     env.await_consistency().await?;
     let stray = fund(payer, &ea, "7").await?;
     let funding = fund(payer, &ea, "3600").await?;
@@ -150,7 +186,8 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let sources = opened.output.get_unique_sources();
     assert!(sources.contains(&funding));
     assert!(!sources.contains(&stray));
-    assert!(payer.get_parked_spend().await?.result.iter().any(|tx| tx.id == stray));
+    assert_parked(payer, &stray).await?;
+    assert_unparked(payer, &funding).await?;
     assert!(!beneficiary.get_incoming_raves().await?.result.iter().any(|tx| tx.id == open_hash),
         "name-only beneficiary allocation must not generate a receipt");
 
@@ -188,19 +225,21 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     env.await_consistency().await?;
     let earned_text = total_earned.to_string();
     beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, earned_text.as_str())], vec![], vec![], vec![]));
-    assert!(run(executor, &ea, &global).await.is_err(), "closed stream must reject a second settlement");
+    assert_refused(run(executor, &ea, &global).await, "Agreement is closed");
+    let payer_after_stream = (10000 - 10 - 7 - total_earned).to_string();
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, payer_after_stream.as_str())], vec![], vec![], vec![]));
 
     // 5. A whole-period subscription gives a deterministic no-new-period case,
     // without a flaky attempt to execute a second run within one wall-clock second.
     let subscription = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
-        "subscription no-op", 3600, 4).await?;
+        "subscription no-op", 3600, 4, "1", "0").await?;
     env.await_consistency().await?;
     fund(payer, &subscription, "4").await?;
     env.await_consistency().await?;
     let (sub_open, _) = run(executor, &subscription, &global).await?;
     env.await_consistency().await?;
     assert_eq!(locked(&sub_open), 4);
-    assert!(run(executor, &subscription, &global).await.is_err(), "no newly matured period must fail");
+    assert_refused(run(executor, &subscription, &global).await, "No newly matured periods");
     request_cancel(payer, &subscription).await?;
     env.await_consistency().await?;
     let (sub_close, sub_hash) = run(executor, &subscription, &global).await?;
@@ -211,5 +250,69 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     assert!(sub_close.output.locked.is_none());
     payer.create_receipt_from_rave(&sub_hash).await?;
     env.await_consistency().await?;
+
+    // 6. Unsupported base index and excess decimal precision fail before opening.
+    let wrong_unit = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "unsupported index", 1, 1, "1", "1").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &wrong_unit, &global).await, "Only base unit index 0");
+    let wrong_rate = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "unsupported precision", 1, 1, "0.0000001", "0").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &wrong_rate, &global).await, "exceeds supported decimal precision");
+
+    // 7. A full deposit of 1 cannot prove that 0.5 is representable. The
+    // opening must refuse until two exact 0.5 spends prove the quantum.
+    // Use a two-second billing interval to exercise successful recurring billing.
+    let fractional = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "fractional subscription completion", 2, 2, "0.5", "0").await?;
+    env.await_consistency().await?;
+    let insufficient_proof = fund(payer, &fractional, "1").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &fractional, &global).await, "Precision proof requires two exact deposits");
+    assert_parked(payer, &insufficient_proof).await?;
+    let quantum = fund(payer, &fractional, "0.5").await?;
+    let rest = fund(payer, &fractional, "0.5").await?;
+    env.await_consistency().await?;
+    let (fractional_open, _) = run(executor, &fractional, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&fractional_open), 1);
+    assert_parked(payer, &insufficient_proof).await?;
+    assert_unparked(payer, &quantum).await?;
+    assert_unparked(payer, &rest).await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (completed, completion_hash) = run(executor, &fractional, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(value(&completed, "status"), json!("completed"));
+    assert_eq!(value(&completed, "paid_periods"), json!(2));
+    assert_eq!(paid(&completed, &beneficiary_key), 1);
+    assert!(completed.output.locked.is_none());
+    beneficiary.create_receipt_from_rave(&completion_hash).await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &fractional, &global).await, "Agreement is closed");
+
+    // 8. A fractional entitlement must actually be collected, not merely
+    // two fractional periods whose final payout happens to be whole.
+    let single = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "single fractional period", 1, 1, "0.125", "0").await?;
+    env.await_consistency().await?;
+    fund(payer, &single, "0.125").await?;
+    env.await_consistency().await?;
+    let (single_open, _) = run(executor, &single, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(value(&single_open, "status"), json!("active"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (single_done, single_hash) = run(executor, &single, &global).await?;
+    env.await_consistency().await?;
+    assert_eq!(value(&single_done, "status"), json!("completed"));
+    let expected_fraction = ZFuel::from_str("0.125")?;
+    let actual = ZFuel::from_str(value(&single_done, "paid_this_run").as_str().expect("string amount"))?;
+    assert_eq!(actual, expected_fraction);
+    assert!(single_done.output.locked.is_none());
+    beneficiary.create_receipt_from_rave(&single_hash).await?;
+    env.await_consistency().await?;
+    let beneficiary_final = format!("{}.125", total_earned + 1);
+    beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, beneficiary_final.as_str())], vec![], vec![], vec![]));
+
     Ok(())
 }

@@ -144,5 +144,37 @@ class AccountingTests(unittest.TestCase):
                 self.assertEqual(initial, paid+r)
                 self.assertEqual(v.locked, 0)
 
+def significant_places(value):
+    return max(0, -value.normalize().as_tuple().exponent)
+
+def funding_plan(rate, term):
+    total = scale(rate, term)
+    if significant_places(total) < significant_places(rate):
+        return [rate, total - rate]
+    return [total]
+
+class FundingPrecisionTests(unittest.TestCase):
+    def test_hidden_precision(self):
+        self.assertEqual(funding_plan(Decimal("0.001"), 1000),
+                         [Decimal("0.001"), Decimal("0.999")])
+    def test_stream_example(self):
+        self.assertEqual(funding_plan(Decimal("0.01"), 86400),
+                         [Decimal("0.01"), Decimal("863.99")])
+    def test_single_deposit_proves_precision(self):
+        self.assertEqual(funding_plan(Decimal("0.125"), 3), [Decimal("0.375")])
+    def test_equal_split(self):
+        self.assertEqual(funding_plan(Decimal("0.5"), 2), [Decimal("0.5"), Decimal("0.5")])
+    def test_whole_units(self):
+        self.assertEqual(funding_plan(Decimal("25"), 4), [Decimal("100")])
+    def test_randomized_precision_proof(self):
+        rng = random.Random(217)
+        for _ in range(1000):
+            rate = Decimal(rng.randint(1, 1000000)).scaleb(-rng.randint(0, 6))
+            term = rng.randint(1, 10000)
+            plan = funding_plan(rate, term)
+            self.assertEqual(sum(plan), rate * term)
+            self.assertTrue(all(x > 0 for x in plan))
+            self.assertGreaterEqual(max(map(significant_places, plan)), significant_places(rate))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

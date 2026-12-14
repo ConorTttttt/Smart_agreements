@@ -1,9 +1,9 @@
 /// Subject: continuous_payment_stream — prepaid time-based payment streams and fixed-interval subscriptions.
 ///
 /// Inputs:
-/// payer_spender_allocations: array of ParkedSpendBalance links; consumes one exact funding spend on the opening run and rejects any extras.
+/// payer_spender_allocations: balance-backed opening funding; one exact total if it proves rate precision, otherwise two exact spends (rate and total minus rate). Extras stay parked.
 /// cancel: array of consumed ParkedData boolean links ({ "cancel": true }); valid payer-authored links cancel after opening, malformed/unauthorised links may be redacted on a successful run.
-/// unyt_index: fixed string unit index of the single conserved non-gateable unit used.
+/// unyt_index: "0" only; deploy only on a verified standard monetary base unit.
 /// beneficiary: fixed AgentPubKeyB64 receiving matured payments.
 /// rate: fixed positive ZFuel string paid per completed period.
 /// period_seconds: fixed positive integer length of one period (1 = per-second stream; >1 = fixed-interval subscription).
@@ -12,7 +12,7 @@
 ///
 /// Summary:
 /// Starts at the opening RAVE's executed_timestamp, validates the beneficiary key upfront via a name-only allocation,
-/// and locks the exact prepaid funding (rate * term_periods). Subsequent runs settle whole matured periods using exact
+/// and locks the exact prepaid funding (rate * term_periods) only after its precision has been proven by the parked amounts. Subsequent runs settle whole matured periods using exact
 /// repeated-doubling ZFuel arithmetic and binary search over seconds_before/is_before, rejecting no-op executions.
 /// A valid cancellation settles earned whole periods to the beneficiary and refunds unearned escrow to the payer,
 /// omitting `locked` on terminal runs. Requires AuthorizedExecutor.
@@ -23,6 +23,39 @@ fn equal_fuel(a, b) {
 
 fn positive_fuel(a) {
     is_greater_than_eq(a, "0") && !is_greater_than_eq("0", a)
+}
+
+// Check an unsigned plain decimal and return the number of significant
+// fractional digits (trailing zeroes are not significant). No floats.
+// ZFuel 0.9.1 supports at most six decimal places.
+fn decimal_places(text) {
+    if type_of(text) != "string" || text.len() == 0 || text.len() > 32 {
+        throw "Rate or amount must be a bounded plain decimal string";
+    }
+    let dot = false;
+    let whole = 0;
+    let fraction = 0;
+    let significant = 0;
+    for ch in text {
+        if ch == '.' && !dot {
+            dot = true;
+        } else if ch >= '0' && ch <= '9' {
+            if dot {
+                fraction += 1;
+                if ch != '0' {
+                    significant = fraction;
+                }
+            } else {
+                whole += 1;
+            }
+        } else {
+            throw "Rate or amount must be an unsigned plain decimal";
+        }
+    }
+    if whole == 0 || (dot && fraction == 0) || fraction > 6 {
+        throw "Rate or amount exceeds supported decimal precision or syntax";
+    }
+    significant
 }
 
 // Exact multiplication by a nonnegative bounded integer using only ZFuel addition.
@@ -72,6 +105,12 @@ fn make_allocation(receiver, index, amount, source) {
 
 let index = inputs.unyt_index.data;
 let beneficiary = inputs.beneficiary.data;
+// Index 0 is the standard Unyt base monetary unit. Non-standard
+// economies must verify their base-unit definition before deploying.
+if index != "0" {
+    throw "Only base unit index 0 is supported";
+}
+let rate_places = decimal_places(inputs.rate.data);
 let rate = add_fuel(inputs.rate.data, "0");
 let period = inputs.period_seconds.data;
 let term = inputs.term_periods.data;
@@ -104,6 +143,7 @@ let last_at = executed_timestamp;
 let paid_periods = 0;
 let available = total;
 let source = "";
+let opening_sources = [];
 let cancel_now = false;
 let is_opening = type_of(prior) == "()";
 
@@ -116,51 +156,47 @@ if is_opening {
         });
     }
 
-    // Consume the first valid exact funding deposit; reject extras/mismatches so
-    // the executor can later release them; rejection itself does not unpark them.
+    // The total may hide precision: 0.001 * 1000 == 1. An accepted
+    // parked spend of 1 does not prove a 0.001 receipt is representable.
+    // If the total has fewer significant fractional digits than the rate,
+    // require separate validated spends of rate and total-rate instead.
+    // Each deposit's amount is validated by the DNA against its unit.
+    let split = decimal_places(total) < rate_places;
+    let rest = sub_fuel(total, rate);
+    let rate_found = false;
+    let rest_found = false;
     for entry in deposits {
-        if source != "" {
-            rejected_links.push(#{
-                "hash": entry.link_hash,
-                "reason": "Agreement already funded by another deposit in this run"
-            });
-            continue;
-        }
         let deposit = entry.data;
         if type_of(deposit) != "map" || type_of(deposit.amount) != "map" {
-            rejected_links.push(#{
-                "hash": entry.link_hash,
-                "reason": "Invalid funding payload"
-            });
+            rejected_links.push(#{ "hash": entry.link_hash, "reason": "Invalid funding payload" });
             continue;
         }
         if deposit.amount.len() != 1 || !(index in deposit.amount) {
-            rejected_links.push(#{
-                "hash": entry.link_hash,
-                "reason": "Funding must contain only the configured unit"
-            });
+            rejected_links.push(#{ "hash": entry.link_hash, "reason": "Funding must contain only the configured unit" });
             continue;
         }
-        if !equal_fuel(deposit.amount[index], total) {
-            rejected_links.push(#{
-                "hash": entry.link_hash,
-                "reason": "Deposit must exactly fund all configured periods"
-            });
+        let amount = deposit.amount[index];
+        let use_rate = split && !rate_found && equal_fuel(amount, rate);
+        let use_rest = split && !use_rate && !rest_found && equal_fuel(amount, rest);
+        let use_total = !split && opening_sources.len() == 0 && equal_fuel(amount, total);
+        if !(use_rate || use_rest || use_total) {
+            rejected_links.push(#{ "hash": entry.link_hash, "reason": "Deposit is not a required exact funding amount" });
             continue;
         }
         let candidate_payer = get_spend_links_author(deposit.source);
-        if candidate_payer == beneficiary {
-            rejected_links.push(#{
-                "hash": entry.link_hash,
-                "reason": "Payer and beneficiary must be different"
-            });
+        if candidate_payer == beneficiary || (payer != "" && candidate_payer != payer) {
+            rejected_links.push(#{ "hash": entry.link_hash, "reason": "Funding must be from the same payer, distinct from beneficiary" });
             continue;
         }
-        source = deposit.source;
         payer = candidate_payer;
+        opening_sources.push(deposit.source);
+        if use_rate { rate_found = true; }
+        if use_rest { rest_found = true; }
     }
-
-    if source == "" {
+    if split && !(rate_found && rest_found) {
+        throw "Precision proof requires two exact deposits: rate and total minus rate";
+    }
+    if !split && opening_sources.len() != 1 {
         throw "Initial exact funding deposit is required";
     }
 } else {
@@ -260,8 +296,10 @@ if is_opening {
     // Name-only allocations (empty amounts) register the conserved funding source
     // AND force AgentPubKey validation on both payer and beneficiary before locking
     // funds, without generating deposit notifications or collectable receipts.
-    allocations.push(make_allocation(payer, index, "0", source));
-    allocations.push(make_allocation(beneficiary, index, "0", source));
+    for funding_source in opening_sources {
+        allocations.push(make_allocation(payer, index, "0", funding_source));
+        allocations.push(make_allocation(beneficiary, index, "0", funding_source));
+    }
 } else {
     if positive_fuel(due) {
         allocations.push(make_allocation(beneficiary, index, due, source));

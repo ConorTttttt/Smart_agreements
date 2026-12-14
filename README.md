@@ -1,6 +1,6 @@
-# Unyt Payment Agreements v0.2 — consolidated template
+# Unyt Payment Agreements v0.2.1 — precision-safe opening and integration-test corrections
 
-Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `rave_engine` 0.16.0. This revision incorporates the supplied review and replaces the two almost identical v0.1 scripts with one `continuous_payment_stream` library template and two documentation-only agreement configurations. Per-second streams and fixed-interval subscriptions share the same accounting. No upstream changes have been made.
+Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `rave_engine` 0.16.0. This revision hardens v0.2 and retains one `continuous_payment_stream` library template and two documentation-only agreement configurations. Per-second streams and fixed-interval subscriptions share the same accounting. No upstream changes have been made.
 
 ## Files and installation in a development checkout
 
@@ -10,3 +10,5 @@ Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `
 - `python3 tests/test_accounting_model.py` runs the independent arithmetic model; see `VALIDATION.md` for its scope.
 
 The code is based on the supplied consolidated review, not a new audit of all Unyt validation paths. Read the template README for fixed-term semantics, precision requirements, and authorised executor/liveness assumptions.
+
+**v0.2.1 testing scope:** index 0 only, on a verified standard monetary base unit; a fractional rate may require two funding spends (the rate and the remainder). Read the template README before parking funds. Native compilation and conductor execution are still outstanding.

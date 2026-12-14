@@ -1,29 +1,38 @@
 # Continuous Payment Stream / Recurring Subscription
 
-Experimental v0.2 template for Unyt v1.0.3 (`rave_engine` 0.16.0). One code template supports both a per-second stream (`period_seconds = 1`) and fixed-interval prepaid subscriptions. Each agreement has one payer, one different beneficiary, one authorised executor, one conserved non-gateable monetary unit, and one fixed term. It is not an automatic wallet debit or an infinite renewal facility.
+Experimental v0.2.1 template for Unyt v1.0.3 (`rave_engine` 0.16.0). One code template supports both a per-second stream (`period_seconds = 1`) and fixed-interval prepaid subscriptions. Each agreement has one payer, one different beneficiary, one authorised executor, the standard conserved monetary base unit (index 0), and one fixed term. It is not an automatic wallet debit or an infinite renewal facility.
 
 ## Configure
 
-Replace the placeholder keys in one of the two documentation-only files under `agreements/` with valid Holochain keys. Publish the CodeTemplate and create the corresponding SmartAgreement with its fixed rules. The payer must have the same key in both roles. The executor may be a distinct keeper. No `ExecutorProvided` monetary inputs are used. Use a conserved monetary unit whose precision and allocation rules accept the chosen rate and amounts; the template cannot independently query a unit definition to check these properties.
+Replace the placeholder keys in one of the two documentation-only files under `agreements/` with valid Holochain keys. Publish the CodeTemplate and create the corresponding SmartAgreement with its fixed rules. The payer must have the same key in both roles. The executor may be a distinct keeper. No `ExecutorProvided` monetary inputs are used. Use only a network whose index 0 has been independently verified to be a standard MonetaryUnit. The script rejects every other index. Index 0 is not an authoritative type proof in a custom economy; the engine has no convenient dynamic unit-definition lookup exposed to Rhai. Verify the unit definition before parking funds.
 
 | Input | Source | Meaning |
 |---|---|---|
-| `payer_spender_allocations` | `ProvidedBy: payer_spender`, `ParkedSpendBalance` | Engine-generated array of `{amount, source}` payloads; exactly one valid, full-term funding spend is selected on opening. |
+| `payer_spender_allocations` | `ProvidedBy: payer_spender`, `ParkedSpendBalance` | Engine-generated array of `{amount, source}` payloads; one exact full-term spend or two exact precision-proving spends are selected on opening. |
 | `cancel` | `ProvidedBy: payer_sender`, consumed `ParkedData` | Park `{"cancel": true}` to request cancellation. The link must be authored by the original payer. |
-| `unyt_index` | Fixed string | Index of the conserved monetary unit. |
+| `unyt_index` | Fixed string | Must be `0`; verify standard monetary base-unit type. |
 | `beneficiary` | Fixed string | Agent public key; checked by parsing a name-only allocation at opening. |
-| `rate` | Fixed positive ZFuel string | Amount per completed period. |
+| `rate` | Fixed positive ZFuel string | Unsigned plain decimal, at most six fractional digits. |
 | `period_seconds` | Fixed positive integer | One for a per-second stream; larger for subscriptions. |
 | `term_periods` | Fixed positive integer | Number of prepaid periods. Product of period and term is capped at 315,360,000 seconds. |
 | `previous_execution` | Custom `GetPreviousExecution` | Executor's canonical predecessor, or null on opening. |
 
 ## Lifecycle
 
-1. The payer parks a single balance-backed spend of `rate × term_periods` in the selected unit, and the executor runs the agreement. The funding source is named in empty-amount allocations, validating both keys without creating collectable deposits. The start is the recorded execution timestamp, not the time the deposit was parked. Only the selected deposit is consumed. Other funding links are rejected and remain parked.
+1. The payer parks the required balance-backed funding spends (see precision rule below), and the executor runs the agreement. The funding source is named in empty-amount allocations, validating both keys without creating collectable deposits. The start is the recorded execution timestamp, not the time the deposit was parked. Only the selected one or two deposits are consumed. Other funding links are rejected and remain parked.
 2. The executor runs the agreement again when a payment is due. Each run derives the number of matured periods from the original start and the new execution timestamp. Only the difference from the last paid period count is allocated. The remainder stays in `locked`; the beneficiary collects the RAVE receipt separately. A run with no newly matured period and no valid cancellation fails rather than committing a no-op.
 3. The payer may park consumed data `{"cancel": true}` using `payer_sender`. On processing it, matured amounts are allocated to the beneficiary and unearned funds returned to the original payer. If the full term has already matured, the agreement completes instead. Terminal runs omit `locked`; no subsequent run can reopen the agreement. Create a new agreement for renewal.
 
 The example stream costs 864 units for 86,400 seconds at 0.01 per second; the subscription costs 100 units for four 604,800-second periods at 25 per period. Subscriptions bill in arrears for *completed* periods, not on calendar dates or in advance. Partial billing periods are unearned, with no proration. For metered hosting this is a time-based retainer, not proof that services were delivered.
+
+## Funding precision rule (v0.2.1)
+
+Let T = rate × term_periods. Ignore trailing decimal zeroes when counting significant fractional digits.
+
+- If T has at least as many significant fractional digits as rate, park one spend of T.
+- Otherwise park exactly two spends, one of rate and one of T − rate, both authored by the same payer. No single full-total spend is accepted in this case. If the two amounts are equal, they still must be separate links.
+
+This proves rate precision through the DNA's validation of a rate-sized or equally precise parked amount, rather than trusting a user-supplied precision number. It is deliberately conservative. For the 24-hour example, park 0.01 and 863.99, not 864. For the weekly example park 100. For rate 0.125 and term 1 park 0.125. If the network has insufficient precision, the necessary spend cannot validate. A failed opening does not release already-parked spends; calculate the funding plan before parking.
 
 ## Output
 

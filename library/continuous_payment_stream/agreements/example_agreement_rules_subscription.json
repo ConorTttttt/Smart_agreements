@@ -57,7 +57,7 @@
     {
       "ct_role_id": "payer_spender",
       "display_name": "Funding payer",
-      "description": "Funds all prepaid subscription periods with a single balance-backed parked spend.",
+      "description": "Funds the full term using one exact total spend, or two exact spends of rate and total minus rate when the total hides rate precision. See README.",
       "qualification": {
         "Authorized": [
           "uhCAk_REPLACE_PAYER"
