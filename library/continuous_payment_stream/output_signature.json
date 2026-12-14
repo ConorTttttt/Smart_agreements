@@ -1,0 +1,167 @@
+{
+  "type": "object",
+  "properties": {
+    "unyt_allocation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "receiver": {
+            "type": "string"
+          },
+          "amounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "receiver",
+          "amounts",
+          "sources"
+        ]
+      }
+    },
+    "locked": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "carryover": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "completed",
+            "cancelled"
+          ]
+        },
+        "payer": {
+          "type": "string"
+        },
+        "beneficiary": {
+          "type": "string"
+        },
+        "unyt_index": {
+          "type": "string"
+        },
+        "rate": {
+          "type": "string"
+        },
+        "period_seconds": {
+          "type": "integer"
+        },
+        "term_periods": {
+          "type": "integer"
+        },
+        "start_at": {
+          "type": "string"
+        },
+        "last_at": {
+          "type": "string"
+        },
+        "paid_periods": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "payer",
+        "beneficiary",
+        "unyt_index",
+        "rate",
+        "period_seconds",
+        "term_periods",
+        "start_at",
+        "last_at",
+        "paid_periods"
+      ],
+      "additionalProperties": false
+    },
+    "computed_values": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "completed",
+            "cancelled"
+          ]
+        },
+        "payer": {
+          "type": "string"
+        },
+        "beneficiary": {
+          "type": "string"
+        },
+        "unyt_index": {
+          "type": "string"
+        },
+        "start_at": {
+          "type": "string"
+        },
+        "settled_at": {
+          "type": "string"
+        },
+        "period_seconds": {
+          "type": "integer"
+        },
+        "term_periods": {
+          "type": "integer"
+        },
+        "paid_periods": {
+          "type": "integer"
+        },
+        "paid_this_run": {
+          "type": "string"
+        },
+        "total_paid": {
+          "type": "string"
+        },
+        "refunded_this_run": {
+          "type": "string"
+        },
+        "remaining_locked": {
+          "type": "string"
+        },
+        "total_funded": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "payer",
+        "beneficiary",
+        "unyt_index",
+        "start_at",
+        "settled_at",
+        "period_seconds",
+        "term_periods",
+        "paid_periods",
+        "paid_this_run",
+        "total_paid",
+        "refunded_this_run",
+        "remaining_locked",
+        "total_funded"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "unyt_allocation",
+    "carryover",
+    "computed_values"
+  ],
+  "additionalProperties": false
+}

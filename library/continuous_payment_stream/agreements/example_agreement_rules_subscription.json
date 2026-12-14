@@ -1,0 +1,89 @@
+{
+  "title": "Recurring Subscription (example only)",
+  "input_rules": [
+    {
+      "name": "payer_spender_allocations",
+      "instruction": {
+        "ProvidedBy": "payer_spender"
+      }
+    },
+    {
+      "name": "cancel",
+      "instruction": {
+        "ProvidedBy": "payer_sender"
+      }
+    },
+    {
+      "name": "unyt_index",
+      "instruction": {
+        "Fixed": "0"
+      }
+    },
+    {
+      "name": "beneficiary",
+      "instruction": {
+        "Fixed": "uhCAk_REPLACE_BENEFICIARY"
+      }
+    },
+    {
+      "name": "rate",
+      "instruction": {
+        "Fixed": "25"
+      }
+    },
+    {
+      "name": "period_seconds",
+      "instruction": {
+        "Fixed": 604800
+      }
+    },
+    {
+      "name": "term_periods",
+      "instruction": {
+        "Fixed": 4
+      }
+    },
+    {
+      "name": "previous_execution",
+      "instruction": {
+        "Custom": "GetPreviousExecution"
+      }
+    }
+  ],
+  "executor_rules": {
+    "AuthorizedExecutor": "uhCAk_REPLACE_EXECUTOR"
+  },
+  "roles": [
+    {
+      "ct_role_id": "payer_spender",
+      "display_name": "Funding payer",
+      "description": "Funds all prepaid subscription periods with a single balance-backed parked spend.",
+      "qualification": {
+        "Authorized": [
+          "uhCAk_REPLACE_PAYER"
+        ]
+      }
+    },
+    {
+      "ct_role_id": "payer_sender",
+      "display_name": "Payer cancellation",
+      "description": "Optionally parks consumed ParkedData {\"cancel\": true} after opening to refund unearned periods. Must use the same key as payer_spender.",
+      "qualification": {
+        "Authorized": [
+          "uhCAk_REPLACE_PAYER"
+        ]
+      }
+    }
+  ],
+  "tags": [
+    {
+      "Public": "continuous-payment-stream"
+    },
+    {
+      "Public": "recurring-subscription"
+    }
+  ],
+  "permissions": {
+    "Default": null
+  }
+}

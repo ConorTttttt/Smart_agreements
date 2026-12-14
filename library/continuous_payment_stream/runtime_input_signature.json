@@ -1,0 +1,80 @@
+{
+  "type": "object",
+  "properties": {
+    "consumed_inputs": {
+      "type": "object",
+      "properties": {
+        "payer_spender_allocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "amount",
+              "source"
+            ]
+          }
+        },
+        "cancel": {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          }
+        }
+      },
+      "required": [
+        "payer_spender_allocations",
+        "cancel"
+      ]
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "unyt_index": {
+          "type": "string"
+        },
+        "beneficiary": {
+          "type": "string"
+        },
+        "rate": {
+          "type": "string"
+        },
+        "period_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 315360000
+        },
+        "term_periods": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 315360000
+        },
+        "previous_execution": {
+          "type": "any"
+        }
+      },
+      "required": [
+        "unyt_index",
+        "beneficiary",
+        "rate",
+        "period_seconds",
+        "term_periods",
+        "previous_execution"
+      ]
+    }
+  },
+  "required": [
+    "consumed_inputs",
+    "inputs"
+  ]
+}
