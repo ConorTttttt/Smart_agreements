@@ -18,6 +18,10 @@ The Rhai implementation, schemas and example configurations are unchanged. Exten
 
 Some API refusal checks intentionally assert failure and independently verify balances/standing rather than assume a particular error string. These are tests of the normal coordinator API, not handcrafted invalid DHT actions.
 
+## Observed v0.2.2 result
+
+User-reported native test output on 2026-12-14, following installation of test changes from commit `140585fbe92bf335483a659bd8099a0da96cc3a2`. Nextest run ID `1b24391c-6e3e-4a2a-bdc7-c7e849492ca4`: **1 passed, 0 failed, 79 skipped**, 225.706 seconds. All five adversarial progress markers were printed and the lifecycle test completed successfully. No retries were configured. The log included a transient SQLite database-locked error during initialization and TLS/consistency warnings; none prevented this run from passing. This is supplied execution evidence, not an independently reproduced run or full-suite result.
+
 ## Run
 
 Copy the updated Rust file into the pinned Unyt v1.0.3 checkout, with the existing template and module declaration installed. From the Nix shell:
@@ -26,7 +30,7 @@ Copy the updated Rust file into the pinned Unyt v1.0.3 checkout, with the existi
 cargo nextest run --package sweettest --retries 0 --no-capture -E 'test(/continuous_payment_stream_lifecycle_full_arc/)'
 ```
 
-On memory-constrained hosts preserve the existing disk-backed CARGO_TARGET_DIR and TMPDIR; use one test at a time. No native v0.2.2 compilation or execution has been performed here. The previous passing lifecycle result does not establish that these new assertions pass.
+On memory-constrained hosts preserve the existing disk-backed CARGO_TARGET_DIR and TMPDIR; use one test at a time. The observed user-run result is recorded above. Independent reproduction and the remaining suite are outstanding.
 
 ## Not yet covered
 
