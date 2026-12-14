@@ -1,4 +1,4 @@
-//! Integration-test draft for Unyt v1.0.3 (rave_engine 0.16.0).
+//! Lifecycle and adversarial integration tests for Unyt v1.0.3 (rave_engine 0.16.0).
 //! Run with a real conductor in Full arc mode; no mocked clock or float amounts.
 //! The fixture uses the public library loader but instantiates agreements explicitly,
 //! since example_agreement_rules_*.json files are intentionally not loaded live.
@@ -57,27 +57,31 @@ async fn fund(payer: &UnytAgent, ea: &ActionHash, amount: &str) -> Result<Action
     }).await?.expect())
 }
 
-async fn request_cancel(payer: &UnytAgent, ea: &ActionHash) -> Result<()> {
-    payer.create_parked_link(CreateParkedLinkInput {
+async fn park_cancel(actor: &UnytAgent, ea: &ActionHash, cancel: bool) -> Result<ActionHashB64> {
+    let (hash, _) = actor.create_parked_link(CreateParkedLinkInput {
         ea_id: ea.clone(),
         executor: None,
         parked_link_type: ParkedLinkType::ParkedData((ParkedData {
             ct_role_id: "payer_sender".to_string(),
             amount: None,
-            payload: json!({"cancel": true}),
+            payload: json!({"cancel": cancel}),
         }, true)),
-    }).await?;
-    Ok(())
+    }).await?.result;
+    Ok(hash.into())
 }
 
 async fn run(executor: &UnytAgent, ea: &ActionHash, global: &ActionHash) -> Result<(RAVE, ActionHashB64)> {
+    run_with_links(executor, ea, global, vec![]).await
+}
+
+async fn run_with_links(executor: &UnytAgent, ea: &ActionHash, global: &ActionHash, links: Vec<Transaction>) -> Result<(RAVE, ActionHashB64)> {
     let (rave, hash) = executor.execute_rave(RAVEExecuteInputs {
         executor_inputs: json!({}),
         ea_id: ea.clone(),
         global_definition: global.clone(),
         lane_definitions: vec![],
         strategy: GetStrategy::Local,
-        links: vec![],
+        links,
     }).await?.result;
     Ok((rave, hash.into()))
 }
@@ -88,13 +92,21 @@ async fn assert_parked(agent: &UnytAgent, id: &ActionHashB64) -> Result<()> {
     Ok(())
 }
 
+// Capture a genuine live parked transaction for an explicit replay attempt.
+async fn live_transaction(agent: &UnytAgent, id: &ActionHashB64) -> Result<Transaction> {
+    match agent.zome_calls().get_parked_link_standing(id.clone().into()).await?.result {
+        ParkedLinkStanding::Parked(tx) => Ok(*tx),
+        other => panic!("expected live transaction {id}, got {other:?}"),
+    }
+}
+
 async fn assert_unparked(agent: &UnytAgent, id: &ActionHashB64) -> Result<()> {
     let standing = agent.zome_calls().get_parked_link_standing(id.clone().into()).await?.result;
     assert!(matches!(standing, ParkedLinkStanding::Unparked), "expected unparked link {id}, got {standing:?}");
     Ok(())
 }
 
-fn assert_refused(result: Result<(RAVE, ActionHashB64)>, expected: &str) {
+fn assert_refused<T>(result: Result<T>, expected: &str) {
     match result {
         Ok(_) => panic!("expected refusal containing {expected}"),
         Err(e) => {
@@ -180,6 +192,15 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let stray = fund(payer, &ea, "7").await?;
     let funding = fund(payer, &ea, "3600").await?;
     env.await_consistency().await?;
+    println!("ADVERSARIAL: unauthorized cancellation and execution");
+    assert_refused(park_cancel(beneficiary, &ea, true).await, "not authorized for role");
+    let live_funding = live_transaction(payer, &funding).await?;
+    // Public API test: its early filter can refuse before the integrity gate.
+    assert!(run_with_links(beneficiary, &ea, &global, vec![live_funding]).await.is_err(),
+        "non-executor must not open the agreement");
+    env.await_consistency().await?;
+    assert_parked(payer, &funding).await?;
+    assert_parked(payer, &stray).await?;
     let (opened, open_hash) = run(executor, &ea, &global).await?;
     env.await_consistency().await?;
     assert_eq!(value(&opened, "status"), json!("active"));
@@ -210,8 +231,17 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let elapsed_text = elapsed.to_string();
     beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, elapsed_text.as_str())], vec![], vec![], vec![]));
 
-    // 4. Mid-term cancellation settles the earned delta and refunds the rest.
-    request_cancel(payer, &ea).await?;
+    println!("ADVERSARIAL: duplicate receipt");
+    assert!(beneficiary.create_receipt_from_rave(&claim_hash).await.is_err(),
+        "duplicate receipt must be refused");
+    env.await_consistency().await?;
+    beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, elapsed_text.as_str())], vec![], vec![], vec![]));
+
+    // 4. Multiple pending valid requests plus a false request must settle once.
+    println!("ADVERSARIAL: multiple cancellation links and false cancellation");
+    let cancel_one = park_cancel(payer, &ea, true).await?;
+    let cancel_two = park_cancel(payer, &ea, true).await?;
+    let cancel_false = park_cancel(payer, &ea, false).await?;
     env.await_consistency().await?;
     let (closed, close_hash) = run(executor, &ea, &global).await?;
     env.await_consistency().await?;
@@ -226,6 +256,12 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     if total_earned > elapsed { beneficiary.create_receipt_from_rave(&close_hash).await?; }
     payer.create_receipt_from_rave(&close_hash).await?;
     env.await_consistency().await?;
+    assert_unparked(payer, &cancel_one).await?;
+    assert_unparked(payer, &cancel_two).await?;
+    assert_unparked(payer, &cancel_false).await?;
+    assert!(payer.create_receipt_from_rave(&close_hash).await.is_err(),
+        "duplicate refund receipt must be refused");
+    env.await_consistency().await?;
     let earned_text = total_earned.to_string();
     beneficiary.get_ledger().await?.expect_param(Ledger::new(vec![(0, earned_text.as_str())], vec![], vec![], vec![]));
     assert_refused(run(executor, &ea, &global).await, "Agreement is closed");
@@ -237,13 +273,26 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     let subscription = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
         "subscription no-op", 3600, 4, "1", "0").await?;
     env.await_consistency().await?;
-    fund(payer, &subscription, "4").await?;
+    println!("ADVERSARIAL: premature cancel, funding replay, additional funding");
+    let premature = park_cancel(payer, &subscription, true).await?;
+    let sub_funding = fund(payer, &subscription, "4").await?;
     env.await_consistency().await?;
+    let replay = live_transaction(payer, &sub_funding).await?;
     let (sub_open, _) = run(executor, &subscription, &global).await?;
     env.await_consistency().await?;
     assert_eq!(locked(&sub_open), 4);
-    assert_refused(run(executor, &subscription, &global).await, "No newly matured periods");
-    request_cancel(payer, &subscription).await?;
+    assert_parked(payer, &premature).await?;
+    assert_unparked(payer, &sub_funding).await?;
+    assert_refused(run_with_links(executor, &subscription, &global, vec![replay]).await,
+        "No newly matured periods");
+    // A fresh exact-total spend is not a permitted top-up either.
+    let extra = fund(payer, &subscription, "4").await?;
+    env.await_consistency().await?;
+    let extra_tx = live_transaction(payer, &extra).await?;
+    assert_refused(run_with_links(executor, &subscription, &global, vec![extra_tx]).await,
+        "No newly matured periods");
+    assert_parked(payer, &extra).await?;
+    assert_parked(payer, &premature).await?;
     env.await_consistency().await?;
     let (sub_close, sub_hash) = run(executor, &subscription, &global).await?;
     env.await_consistency().await?;
@@ -253,6 +302,11 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     assert!(sub_close.output.locked.is_none());
     payer.create_receipt_from_rave(&sub_hash).await?;
     env.await_consistency().await?;
+    assert_unparked(payer, &premature).await?;
+    assert_parked(payer, &extra).await?;
+    assert_refused(run(executor, &subscription, &global).await, "Agreement is closed");
+    let payer_after_subscription = (10000 - 10 - 7 - total_earned - 4).to_string();
+    payer.get_ledger().await?.expect_param(Ledger::new(vec![(0, payer_after_subscription.as_str())], vec![], vec![], vec![]));
 
     // 6. Unsupported base index and excess decimal precision fail before opening.
     let wrong_unit = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
@@ -263,6 +317,16 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
         "unsupported precision", 1, 1, "0.0000001", "0").await?;
     env.await_consistency().await?;
     assert_refused(run(executor, &wrong_rate, &global).await, "exceeds supported decimal precision");
+
+    println!("ADVERSARIAL: duration bounds and zero rate");
+    let excessive_term = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "excessive term", 315360000, 2, "1", "0").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &excessive_term, &global).await, "Term exceeds the ten-year bound");
+    let zero_rate = create_stream(payer, &code_id, payer, executor, &beneficiary_key,
+        "zero rate", 1, 1, "0", "0").await?;
+    env.await_consistency().await?;
+    assert_refused(run(executor, &zero_rate, &global).await, "Rate must be positive");
 
     // 7. A full deposit of 1 cannot prove that 0.5 is representable. The
     // opening must refuse until two exact 0.5 spends prove the quantum.

@@ -12,3 +12,7 @@ Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `
 The code is based on the supplied consolidated review, not a new audit of all Unyt validation paths. Read the template README for fixed-term semantics, precision requirements, and authorised executor/liveness assumptions.
 
 **v0.2.1 testing scope:** index 0 only, on a verified standard monetary base unit; a fractional rate may require two funding spends (the rate and the remainder). Read the template README before parking funds. Native compilation and conductor execution are still outstanding.
+
+## v0.2.2 adversarial test branch
+
+The v0.2.1 native lifecycle passed on 2026-12-14. This branch preserves the tested Rhai and configuration and expands the native test in the same fixture. The new cases are unrun; see VALIDATION.md for scope, observed baseline and remaining risks.
