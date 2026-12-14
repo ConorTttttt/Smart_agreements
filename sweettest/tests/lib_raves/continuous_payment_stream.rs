@@ -165,7 +165,10 @@ async fn continuous_payment_stream_lifecycle_full_arc() -> Result<()> {
     env.await_consistency().await?;
     let bad_fund = fund(payer, &bad, "10").await?;
     env.await_consistency().await?;
-    assert_refused(run(executor, &bad, &global).await, "Invalid agent");
+    // v1.0.3's Allocation::try_from tries both receiver encodings and
+    // reports this generic parse failure when neither is a valid public key.
+    assert_refused(run(executor, &bad, &global).await,
+        "Failed to parse output: 'receiver' must be a string or an array");
     assert_parked(payer, &bad_fund).await?;
 
     // 2. Valid opening with a stray wrong-amount spend in the same run.
