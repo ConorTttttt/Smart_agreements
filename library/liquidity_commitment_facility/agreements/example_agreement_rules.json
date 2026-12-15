@@ -1,0 +1,93 @@
+{
+  "title": "Liquidity Commitment Facility \u2014 example only",
+  "input_rules": [
+    {
+      "name": "provider_spender",
+      "instruction": {
+        "ProvidedBy": "provider_spender"
+      }
+    },
+    {
+      "name": "borrower_spender",
+      "instruction": {
+        "ProvidedBy": "borrower_spender"
+      }
+    },
+    {
+      "name": "borrower_withdrawer",
+      "instruction": {
+        "ProvidedBy": "borrower_withdrawer"
+      }
+    },
+    {
+      "name": "terms",
+      "instruction": {
+        "Fixed": {
+          "provider": "REPLACE_PROVIDER_KEY",
+          "borrower": "REPLACE_BORROWER_KEY",
+          "executor": "REPLACE_EXECUTOR_KEY",
+          "capacity_minor": 10000000,
+          "commitment_bps": 100,
+          "borrowing_bps": 600,
+          "start_timestamp": "2027-01-01T00:00:00Z",
+          "duration_seconds": 31536000
+        }
+      }
+    },
+    {
+      "name": "previous_execution",
+      "instruction": {
+        "Custom": "GetPreviousExecution"
+      }
+    },
+    {
+      "name": "operation",
+      "instruction": {
+        "ExecutorProvided": null
+      }
+    }
+  ],
+  "executor_rules": {
+    "AuthorizedExecutor": "REPLACE_EXECUTOR_KEY"
+  },
+  "roles": [
+    {
+      "ct_role_id": "provider_spender",
+      "display_name": "Liquidity provider",
+      "description": "Parks reserved capital.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_PROVIDER_KEY"
+        ]
+      }
+    },
+    {
+      "ct_role_id": "borrower_spender",
+      "display_name": "Borrower repayment",
+      "description": "Parks repayments in base unit.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_BORROWER_KEY"
+        ]
+      }
+    },
+    {
+      "ct_role_id": "borrower_withdrawer",
+      "display_name": "Borrower draw consent",
+      "description": "Signs an activation or draw request.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_BORROWER_KEY"
+        ]
+      }
+    }
+  ],
+  "tags": [
+    {
+      "Public": "liquidity"
+    }
+  ],
+  "permissions": {
+    "Default": null
+  }
+}

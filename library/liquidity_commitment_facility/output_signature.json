@@ -1,0 +1,135 @@
+{
+  "type": "object",
+  "properties": {
+    "unyt_allocation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "receiver": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "amounts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 65
+          }
+        },
+        "required": [
+          "receiver",
+          "amounts",
+          "sources"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 2
+    },
+    "locked": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+      }
+    },
+    "carryover": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "computed_values": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "overdue",
+            "closed"
+          ]
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "principal_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "available_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees_due_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "fee_remainder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 315359999999
+        },
+        "drawn_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees_paid_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "principal_paid_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "released_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "elapsed_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000
+        }
+      },
+      "required": [
+        "status",
+        "sequence",
+        "principal_minor",
+        "available_minor",
+        "fees_due_minor",
+        "fee_remainder",
+        "drawn_minor",
+        "fees_paid_minor",
+        "principal_paid_minor",
+        "released_minor",
+        "elapsed_seconds"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "unyt_allocation",
+    "carryover",
+    "computed_values"
+  ],
+  "additionalProperties": false
+}
