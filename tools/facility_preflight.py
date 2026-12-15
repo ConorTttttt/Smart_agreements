@@ -67,9 +67,11 @@ def build(terms, template_hash, example):
 
 
 def compare(expected, published):
-    for key,value in expected.items():
-        require(key in published and published[key]==value, f'published agreement mismatch: {key}')
-    # Extra metadata (id/author/published_at) is normal in SmartAgreementExt.
+    # Reuse the strict, Serde-aware comparison. Imported here to avoid a
+    # module-level dependency cycle with the full export auditor.
+    from facility_audit import compare_fields, normal_agreement
+    compare_fields(normal_agreement(expected), normal_agreement(published))
+    # This checks only agreement fields. Use facility_audit.py for both exports.
 
 
 def main():
@@ -79,10 +81,11 @@ def main():
     parser.add_argument('--published',type=Path,help='Freshly retrieved published agreement JSON object')
     args=parser.parse_args()
     try:
-        expected=build(json.loads(args.terms.read_text()),args.template_hash,json.loads(EXAMPLE.read_text()))
+        from facility_audit import load
+        expected=build(load(args.terms),args.template_hash,load(EXAMPLE))
         if args.published:
-            compare(expected,json.loads(args.published.read_text()))
-            print('Agreement configuration matches; verify chain record, unit definitions and template hash independently.')
+            compare(expected,load(args.published))
+            print('Agreement configuration matches; use facility_audit.py for template bytes, and independently verify chain records and unit definitions.')
         else:
             print(json.dumps(expected,indent=2))
     except (ValueError,KeyError,TypeError,OSError) as e:
