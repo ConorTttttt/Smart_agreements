@@ -13,10 +13,13 @@
           },
           "amounts": {
             "type": "object",
-            "additionalProperties": {
-              "type": "string",
-              "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
-            }
+            "properties": {
+              "0": {
+                "type": "string",
+                "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+              }
+            },
+            "additionalProperties": false
           },
           "sources": {
             "type": "array",
@@ -25,7 +28,9 @@
               "minLength": 1,
               "maxLength": 128
             },
-            "maxItems": 65
+            "maxItems": 65,
+            "minItems": 1,
+            "uniqueItems": true
           }
         },
         "required": [
@@ -39,14 +44,148 @@
     },
     "locked": {
       "type": "object",
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
-      }
+      "properties": {
+        "0": {
+          "type": "string",
+          "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "0"
+      ]
     },
     "carryover": {
       "type": "object",
-      "additionalProperties": true
+      "properties": {
+        "state_version": {
+          "const": 2
+        },
+        "agreement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "terms": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "borrower": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "executor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "capacity_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            },
+            "commitment_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "borrowing_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "start_timestamp": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "duration_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 31536000
+            }
+          },
+          "required": [
+            "provider",
+            "borrower",
+            "executor",
+            "capacity_minor",
+            "commitment_bps",
+            "borrowing_bps",
+            "start_timestamp",
+            "duration_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "principal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "reserve": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "fees_paid_total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "remainder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 315359999999
+        },
+        "last_elapsed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000
+        },
+        "last_timestamp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "overdue",
+            "closed"
+          ]
+        }
+      },
+      "required": [
+        "state_version",
+        "agreement",
+        "terms",
+        "seq",
+        "principal",
+        "reserve",
+        "fees",
+        "fees_paid_total",
+        "remainder",
+        "last_elapsed",
+        "last_timestamp",
+        "status"
+      ],
+      "additionalProperties": false
     },
     "computed_values": {
       "type": "object",
@@ -108,6 +247,16 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 31536000
+        },
+        "refunded_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000000
+        },
+        "fees_paid_total_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
         }
       },
       "required": [
@@ -121,7 +270,9 @@
         "fees_paid_minor",
         "principal_paid_minor",
         "released_minor",
-        "elapsed_seconds"
+        "elapsed_seconds",
+        "refunded_minor",
+        "fees_paid_total_minor"
       ],
       "additionalProperties": false
     }

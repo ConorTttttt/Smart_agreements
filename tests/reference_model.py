@@ -18,12 +18,17 @@ class Facility:
     elapsed: int = 0
     status: str = 'active'
     paid_provider: int = 0
+    fees_paid_total: int = 0
+    last_actual: int = 0
+    last_refund: int = 0
 
     def step(self, t, op='checkpoint', n=0):
         import copy
         x = copy.copy(self)
-        assert x.status != 'closed' and t >= x.elapsed
+        assert x.status != 'closed' and t >= x.last_actual
+        x.last_actual = t
         t = min(t, x.term)
+        x.last_refund = 0
         old = x.reserve
         payout = 0
         draw = 0
@@ -43,10 +48,14 @@ class Facility:
             x.principal += n
             draw = n
         elif op == 'repay':
-            assert 0 < n <= x.fees+x.principal
-            f = min(x.fees, n)
+            assert 0 < n <= 120_000_000
+            applied = min(n, x.fees+x.principal)
+            x.last_refund = n-applied
+            draw = x.last_refund
+            f = min(x.fees, applied)
             x.fees -= f
-            p = n-f
+            x.fees_paid_total += f
+            p = applied-f
             x.principal -= p
             payout += f
             if x.status == 'active': x.reserve += p
@@ -56,6 +65,7 @@ class Facility:
         x.elapsed = t
         assert old+(n if op=='repay' else 0) == x.reserve+payout+draw
         assert x.reserve+x.principal == x.cap if x.status == 'active' else x.reserve == 0
+        assert x.fees + x.fees_paid_total <= (x.cap*x.br+9999)//10000
         x.paid_provider += payout
         self.__dict__.update(x.__dict__)
         return payout, draw

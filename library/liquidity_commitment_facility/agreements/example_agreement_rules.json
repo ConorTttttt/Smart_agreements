@@ -1,14 +1,14 @@
 {
-  "title": "Liquidity Commitment Facility \u2014 example only",
+  "title": "Liquidity Commitment Facility v0.2.0 — example only",
   "input_rules": [
     {
-      "name": "provider_spender",
+      "name": "provider_spender_allocations",
       "instruction": {
         "ProvidedBy": "provider_spender"
       }
     },
     {
-      "name": "borrower_spender",
+      "name": "borrower_spender_allocations",
       "instruction": {
         "ProvidedBy": "borrower_spender"
       }

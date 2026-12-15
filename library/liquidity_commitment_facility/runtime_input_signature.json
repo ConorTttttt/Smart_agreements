@@ -4,70 +4,6 @@
     "consumed_inputs": {
       "type": "object",
       "properties": {
-        "provider_spender": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "amount": {
-                "type": "object",
-                "properties": {
-                  "0": {
-                    "type": "string",
-                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
-                  }
-                },
-                "required": [
-                  "0"
-                ],
-                "additionalProperties": false
-              },
-              "source": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
-              }
-            },
-            "required": [
-              "amount",
-              "source"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 32
-        },
-        "borrower_spender": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "amount": {
-                "type": "object",
-                "properties": {
-                  "0": {
-                    "type": "string",
-                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
-                  }
-                },
-                "required": [
-                  "0"
-                ],
-                "additionalProperties": false
-              },
-              "source": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
-              }
-            },
-            "required": [
-              "amount",
-              "source"
-            ],
-            "additionalProperties": false
-          },
-          "maxItems": 32
-        },
         "borrower_withdrawer": {
           "type": "array",
           "items": {
@@ -83,27 +19,154 @@
               "expected_seq": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 2147483647
+                "maximum": 2147483646
               },
               "amount_minor": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 100000000
+              },
+              "valid_until": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "terms": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "borrower": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "executor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "capacity_minor": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100000000
+                  },
+                  "commitment_bps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2000
+                  },
+                  "borrowing_bps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2000
+                  },
+                  "start_timestamp": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "duration_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 31536000
+                  }
+                },
+                "required": [
+                  "provider",
+                  "borrower",
+                  "executor",
+                  "capacity_minor",
+                  "commitment_bps",
+                  "borrowing_bps",
+                  "start_timestamp",
+                  "duration_seconds"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
               "operation",
               "expected_seq",
-              "amount_minor"
+              "amount_minor",
+              "valid_until",
+              "terms"
             ],
             "additionalProperties": false
           },
           "maxItems": 1
+        },
+        "provider_spender_allocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "object",
+                "properties": {
+                  "0": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+                  }
+                },
+                "required": [
+                  "0"
+                ],
+                "additionalProperties": false
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "amount",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32
+        },
+        "borrower_spender_allocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "object",
+                "properties": {
+                  "0": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+                  }
+                },
+                "required": [
+                  "0"
+                ],
+                "additionalProperties": false
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "amount",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32
         }
       },
       "required": [
-        "provider_spender",
-        "borrower_spender",
+        "provider_spender_allocations",
+        "borrower_spender_allocations",
         "borrower_withdrawer"
       ],
       "additionalProperties": false
@@ -185,7 +248,8 @@
       },
       "required": [
         "terms",
-        "operation"
+        "operation",
+        "previous_execution"
       ],
       "additionalProperties": false
     }

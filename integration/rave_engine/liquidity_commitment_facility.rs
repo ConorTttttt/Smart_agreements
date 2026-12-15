@@ -1,0 +1,153 @@
+//! Copy into crates/rave_engine/src/rhai_engine/tests/ and add the module
+//! to tests/mod.rs. Targets Unyt v1.0.3. Native engine smoke tests, not conductor validation.
+//! Host records are mocked; the actual Rhai script, engine and schema validator are used.
+use super::{parked_spend, shipped_template, shipped_template_file, zome_info};
+use crate::json_schema_validator::{validate_json_schema, validate_rave_inputs};
+use crate::rhai_engine::{PresetVariables, RhaiEngine};
+use crate::types::{LinkTypes, UnitMap};
+use crate::types::entries::rave::parked_link::ParkedData;
+use ::hdk::hdk::set_hdk;
+use ::hdk::prelude::MockHdkT;
+use hdi::prelude::*;
+use serde_json::{json, Value};
+
+const START: i64 = 1_800_000_000_000_000;
+const YEAR: i64 = 31_536_000;
+const TEMPLATE: &str = "liquidity_commitment_facility";
+
+fn agent(seed: u8) -> AgentPubKey { AgentPubKey::from_raw_36(vec![seed;36]) }
+fn hash(seed: u8) -> ActionHash { ActionHash::from_raw_36(vec![seed;36]) }
+fn time(seconds: i64) -> Timestamp { Timestamp::from_micros(START + seconds * 1_000_000) }
+fn terms() -> Value {
+    json!({"provider":agent(1).to_string(),"borrower":agent(2).to_string(),
+        "executor":agent(94).to_string(),"capacity_minor":10000000,
+        "commitment_bps":100,"borrowing_bps":600,"duration_seconds":YEAR,
+        "start_timestamp":time(0).to_string()})
+}
+fn command_record(author: u8, seq: u32, command: &Value) -> Record {
+    let tag = ParkedData {ct_role_id:"borrower_withdrawer".into(),amount:None,
+        payload:json!({"borrower_withdrawer":command})};
+    let index = LinkTypes::iter().position(|v|v==LinkTypes::ParkedData).unwrap() as u8;
+    let action: Action = TypedAction {
+        header: ActionHeader {author:agent(author),timestamp:time(0),action_seq:seq,
+            prev_action:Some(hash(80))},
+        data: CreateLinkData {base_address:hash(90).into(),target_address:agent(94).into(),
+            zome_index:0.into(),link_type:index.into(),tag:LinkTag(rmp_serde::to_vec(&(tag,true)).unwrap())}
+    }.into();
+    Record::new(SignedActionHashed::new_unchecked(action,Signature([0;64])),RecordEntry::NA)
+}
+fn mock_records(records: Vec<Record>) {
+    let mut mock=MockHdkT::new();
+    mock.expect_zome_info().returning(|_|Ok(zome_info()));
+    mock.expect_must_get_valid_record().returning(move |input| {
+        Ok(records.iter().find(|r|r.action_address()==&input.0).expect("unexpected record fetch").clone())
+    });
+    mock.expect_trace().returning(|_|Ok(()));
+    set_hdk(mock);
+}
+fn spend(owner:u8, seq:u32, amount:&str)->Record {
+    parked_spend(owner,seq,hash(81),time(0),UnitMap::from(vec![(0,amount)]),
+        UnitMap::new(),hash(90))
+}
+fn allocation(record:&Record,amount:&str)->Value {
+    let source=record.action_address().to_string();
+    json!({"data":{"amount":{"0":amount},"source":source},"link_hash":source})
+}
+fn cmd(op:&str,seq:i64,n:i64,deadline:i64)->Value {
+    json!({"operation":op,"expected_seq":seq,"amount_minor":n,
+        "valid_until":time(deadline).to_string(),"terms":terms()})
+}
+fn command_input(record:&Record,c:Value)->Value {
+    json!({"data":c,"link_hash":record.action_address().to_string()})
+}
+fn input(op:&str,prev:Value,provider:Vec<Value>,payment:Vec<Value>,commands:Vec<Value>)->Value {
+    json!({"inputs":{"terms":{"data":terms()},"previous_execution":{"data":prev},"operation":{"data":op}},
+        "consumed_inputs":{"provider_spender_allocations":provider,
+            "borrower_spender_allocations":payment,"borrower_withdrawer":commands}})
+}
+fn run(input:&Value,t:i64)->ExternResult<Value> {
+    let script=shipped_template(TEMPLATE);
+    let result=RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
+        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:time(t)}))?;
+    Ok(serde_json::to_value(result.output).unwrap())
+}
+fn checked(input:&Value,t:i64)->Value {
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"runtime_input_signature.json")).unwrap();
+    validate_rave_inputs(&signature,input).expect("runtime schema");
+    let out=run(input,t).expect("Rhai engine execution");
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"output_signature.json")).unwrap();
+    for key in ["computed_values","carryover"] {
+        validate_json_schema(&signature["properties"][key],&out[key]).expect("output sub-schema");
+    }
+    out
+}
+fn prev(seed:u8,out:&Value)->Value {json!({"id":hash(seed).to_string(),"output":out})}
+
+fn activate()->Value {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let request=command_record(2,2,&c);
+    let i=input("activate",Value::Null,vec![allocation(&money,"100000")],vec![],
+        vec![command_input(&request,c)]);
+    mock_records(vec![money,request]);
+    let out=checked(&i,0);
+    assert_eq!(out["locked"]["0"],"100000");
+    assert_eq!(out["carryover"]["principal"],0);
+    out
+}
+
+#[test]
+fn facility_activate_draw_repay_mature_full_native_arc() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    assert_eq!(b["locked"]["0"],"60000");
+    assert_eq!(b["carryover"]["principal"],4_000_000);
+    // At maturity, 3,000 fees plus 40,000 principal are due.
+    // 44,000 paid: release 60,000 reserve + 43,000 to provider, refund 1,000.
+    let money=spend(2,4,"44000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"44000")],vec![]);
+    mock_records(vec![money]);
+    let c=checked(&i,YEAR);
+    assert!(c["locked"].is_null());
+    assert_eq!(c["carryover"]["status"],"closed");
+    assert_eq!(c["computed_values"]["refunded_minor"],100_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"103000");
+    assert_eq!(c["unyt_allocation"][1]["amounts"]["0"],"1000");
+    let i=input("checkpoint",prev(32,&c),vec![],vec![],vec![]);
+    assert!(run(&i,YEAR+1).is_err());
+}
+
+#[test]
+fn facility_rejects_wrong_author_stale_expired_and_changed_terms() {
+    let a=activate();
+    for (author,seq,deadline,change) in [(3,1,60,false),(2,0,60,false),(2,1,1,false),(2,1,60,true)] {
+        let mut c=cmd("draw",seq,100,deadline);
+        if change {c["terms"]["borrowing_bps"]=json!(1);}
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        assert!(run(&i,1).is_err());
+    }
+}
+#[test]
+fn facility_rejects_source_mismatch_missing_predecessor_and_bad_state() {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,2,&c);
+    let mut bad=allocation(&money,"100000");
+    bad["data"]["source"]=json!(hash(50).to_string());
+    let i=input("activate",Value::Null,vec![bad],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![money,req]);
+    assert!(run(&i,0).is_err());
+    let mut a=activate();
+    let mut i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    i["inputs"].as_object_mut().unwrap().remove("previous_execution");
+    assert!(run(&i,1).is_err());
+    a["carryover"]["fees_paid_total"]=json!(20_000_001);
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    assert!(run(&i,1).is_err());
+}
