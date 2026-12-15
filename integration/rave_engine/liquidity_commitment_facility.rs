@@ -248,3 +248,127 @@ fn facility_checkpoint_maturity_then_overdue_repay() {
     assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"43000");
     assert_eq!(d["carryover"]["fees_paid_total"],300_000);
 }
+
+fn refused(i:&Value,t:i64,reason:&str) {
+    let e=run(i,t).expect_err("operation must be refused");
+    assert!(format!("{e:?}").contains(reason),"expected {reason}, got {e:?}");
+}
+
+#[test]
+fn facility_adversarial_draw_refusals_are_specific() {
+    let a=activate();
+    for (author,seq,deadline,n,t,reason) in [
+        (3,1,60,100,1,"wrong command author"),
+        (2,0,60,100,1,"stale or invalid command"),
+        (2,1,1,100,1,"expired command"),
+        (2,1,60,0,1,"draw exceeds available liquidity"),
+        (2,1,60,10_000_001,1,"draw exceeds available liquidity"),
+        (2,1,YEAR+1,100,YEAR,"draw unavailable at maturity"),
+    ] {
+        let c=cmd("draw",seq,n,deadline);
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        refused(&i,t,reason);
+    }
+}
+
+#[test]
+fn facility_adversarial_spend_inputs_are_refused() {
+    let a=activate();
+    let money=spend(2,4,"1");
+    let entry=allocation(&money,"1");
+    let mut wrong_unit=entry.clone();
+    wrong_unit["data"]["amount"]=json!({"1":"1"});
+    let mut fractional=entry.clone();
+    fractional["data"]["amount"]=json!({"0":"0.001"});
+    let mut zero=entry.clone();
+    zero["data"]["amount"]=json!({"0":"0"});
+    let mut negative=entry.clone();
+    negative["data"]["amount"]=json!({"0":"-1"});
+    let mut wrong_source=entry.clone();
+    wrong_source["data"]["source"]=json!(hash(50).to_string());
+    for (entries,reason) in [
+        (vec![wrong_unit],"base unit only"),
+        (vec![fractional],"sub-cent amount unsupported"),
+        (vec![zero],"zero spend"),
+        (vec![negative],"invalid amount digit"),
+        (vec![wrong_source],"spend source mismatch"),
+        (vec![entry.clone(),entry.clone()],"duplicate source"),
+        (vec![entry.clone();33],"invalid spend batch"),
+    ] {
+        mock_records(vec![money.clone()]);
+        let i=input("repay",prev(30,&a),vec![],entries,vec![]);
+        refused(&i,1,reason);
+    }
+    // These deliberately altered input values exercise script checks, not
+    // the integrity zome's separate authoritative link-data re-derivation.
+}
+
+#[test]
+fn facility_adversarial_predecessor_corruption_is_refused() {
+    let a=activate();
+    for (key,value,reason) in [
+        ("state_version",json!(2),"incompatible predecessor or terms"),
+        ("agreement",json!(hash(40).to_string()),"incompatible predecessor or terms"),
+        ("principal",json!(10_000_001),"bad prior state"),
+        ("remainder_us",json!(1_000_000),"bad prior state"),
+        ("service_due_total",json!(1),"bad prior state"),
+        ("last_elapsed_us",json!(1),"prior elapsed mismatch"),
+    ] {
+        let mut corrupt=a.clone();
+        corrupt["carryover"][key]=value;
+        let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+        refused(&i,1,reason);
+    }
+    let mut corrupt=a.clone();
+    corrupt["locked"]["0"]=json!("99999");
+    let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+    refused(&i,1,"prior lock mismatch");
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    refused(&i,0,"checkpoint must advance contractual time");
+    refused(&i,-1,"execution before start");
+}
+
+#[test]
+fn facility_maximum_valid_spend_batch_runs_under_default_budget() {
+    let records:Vec<Record>=(1..=32).map(|n|spend(1,n,"3125")).collect();
+    let funding=records.iter().map(|r|allocation(r,"3125")).collect();
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,40,&c);
+    let i=input("activate",Value::Null,funding,vec![],vec![command_input(&req,c)]);
+    let mut all=records; all.push(req);
+    mock_records(all);
+    let a=checked(&i,0);
+    assert_eq!(a["locked"]["0"],"100000");
+    assert_eq!(a["unyt_allocation"][0]["sources"].as_array().unwrap().len(),32);
+}
+
+#[test]
+fn facility_maximum_contractual_fee_and_full_refund_boundary() {
+    let mut t=terms();
+    t["capacity_minor"]=json!(100_000_000);
+    t["commitment_bps"]=json!(2000);
+    t["borrowing_bps"]=json!(2000);
+    let money=spend(1,1,"1000000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"1000000")],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![money,req]);
+    let a=checked(&i,0);
+    let mut c=cmd("draw",1,100_000_000,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let money=spend(2,4,"1200000");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"1200000")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["computed_values"]["fees_paid_total_minor"],20_000_000);
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"1200000");
+    assert_eq!(d["computed_values"]["refunded_minor"],0);
+}
