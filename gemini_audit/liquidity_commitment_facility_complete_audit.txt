@@ -1,0 +1,2939 @@
+LIQUIDITY COMMITMENT FACILITY v0.3.0 — COMPLETE GEMINI AUDIT BUNDLE
+Source snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+All 26 original files in one UTF-8 text file. Read the audit brief in section 4. Native Rust, Rhai and conductor execution remain unverified.
+
+================ AUDIT SECTION 1: 01_agreement_code_and_schemas.txt ================
+
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 1/4
+AGREEMENT IMPLEMENTATION AND SCHEMAS
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+================ BEGIN FILE: library/liquidity_commitment_facility/agreement_definition_input.json ================
+Git blob: 24a3e416480c5f4cad6b0705ac4a4f68b899e9f7; original byte count: 733
+
+{
+  "type": "object",
+  "properties": {
+    "expected_roles": {
+      "type": "array",
+      "items": [
+        {
+          "const": {
+            "id": "provider_spender",
+            "parked_link_type": "ParkedSpendBalance"
+          }
+        },
+        {
+          "const": {
+            "id": "borrower_spender",
+            "parked_link_type": "ParkedSpendBalance"
+          }
+        },
+        {
+          "const": {
+            "id": "borrower_withdrawer",
+            "parked_link_type": {
+              "ParkedData": true
+            }
+          }
+        }
+      ],
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "expected_roles"
+  ],
+  "additionalProperties": false
+}
+================ END FILE: library/liquidity_commitment_facility/agreement_definition_input.json ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/agreements/example_agreement_rules.json ================
+Git blob: a728b6220815cab923e9251f33fc18dcc41f271c; original byte count: 2135
+
+{
+  "title": "Liquidity Commitment Facility v0.3.0 — example only",
+  "input_rules": [
+    {
+      "name": "provider_spender_allocations",
+      "instruction": {
+        "ProvidedBy": "provider_spender"
+      }
+    },
+    {
+      "name": "borrower_spender_allocations",
+      "instruction": {
+        "ProvidedBy": "borrower_spender"
+      }
+    },
+    {
+      "name": "borrower_withdrawer",
+      "instruction": {
+        "ProvidedBy": "borrower_withdrawer"
+      }
+    },
+    {
+      "name": "terms",
+      "instruction": {
+        "Fixed": {
+          "provider": "REPLACE_PROVIDER_KEY",
+          "borrower": "REPLACE_BORROWER_KEY",
+          "executor": "REPLACE_EXECUTOR_KEY",
+          "capacity_minor": 10000000,
+          "commitment_bps": 100,
+          "borrowing_bps": 600,
+          "start_timestamp": "2027-01-01T00:00:00Z",
+          "duration_seconds": 31536000,
+          "service_period_seconds": 2592000
+        }
+      }
+    },
+    {
+      "name": "previous_execution",
+      "instruction": {
+        "Custom": "GetPreviousExecution"
+      }
+    },
+    {
+      "name": "operation",
+      "instruction": {
+        "ExecutorProvided": null
+      }
+    }
+  ],
+  "executor_rules": {
+    "AuthorizedExecutor": "REPLACE_EXECUTOR_KEY"
+  },
+  "roles": [
+    {
+      "ct_role_id": "provider_spender",
+      "display_name": "Liquidity provider",
+      "description": "Parks reserved capital.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_PROVIDER_KEY"
+        ]
+      }
+    },
+    {
+      "ct_role_id": "borrower_spender",
+      "display_name": "Borrower repayment",
+      "description": "Parks repayments in base unit.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_BORROWER_KEY"
+        ]
+      }
+    },
+    {
+      "ct_role_id": "borrower_withdrawer",
+      "display_name": "Borrower draw consent",
+      "description": "Signs an activation or draw request.",
+      "qualification": {
+        "Authorized": [
+          "REPLACE_BORROWER_KEY"
+        ]
+      }
+    }
+  ],
+  "tags": [
+    {
+      "Public": "liquidity"
+    }
+  ],
+  "permissions": {
+    "Default": null
+  }
+}
+================ END FILE: library/liquidity_commitment_facility/agreements/example_agreement_rules.json ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/execution_code.rhai ================
+Git blob: 8cab61d55e4a7ae23c590eb74a2d8dff0dc571bc; original byte count: 15023
+
+/// Subject: Fully funded revolving liquidity facility, base unit 0, v0.3.0.
+/// Inputs: fixed terms; predecessor (GetPreviousExecution); provider and borrower
+/// balance spends; borrower commands (consumed ParkedData); executor operation.
+/// Summary: Reserve the entire commitment; accrue simple ACT/365 charges on
+/// undrawn and drawn capacity; apply repayments fees-first; release at maturity.
+/// Amounts are bounded integer hundredths of unit 0; no floating point arithmetic.
+/// Deployment: require a sole authorized executor, fixed roles and input rules.
+
+fn check(ok, message) { if !ok { throw message; } }
+fn digits(s) {
+    check(s.len > 0, "empty numeric string");
+    for i in 0..s.len { check("0123456789".contains(s[i]), "invalid amount digit"); }
+}
+fn minor(s) {
+    check(type_of(s) == "string", "amount must be a string");
+    check(s.len <= 26, "amount string too long");
+    let parts = s.split(".");
+    check(parts.len <= 2, "bad decimal");
+    digits(parts[0]);
+    check(parts[0].len <= 7, "amount too large");
+    let n = parse_int(parts[0]) * 100;
+    if parts.len == 2 {
+        digits(parts[1]);
+        check(parts[1].len <= 18, "decimal too long");
+        for i in 0..parts[1].len {
+            let c = parts[1][i];
+            if i == 0 { n += parse_int(c.to_string()) * 10; }
+            else if i == 1 { n += parse_int(c.to_string()); }
+            else { check(c == '0', "sub-cent amount unsupported"); }
+        }
+    }
+    check(n <= 120000000, "amount too large");
+    n
+}
+fn amount(n) {
+    check(n >= 0, "negative allocation");
+    let f = n % 100;
+    let whole = (n / 100).to_string();
+    if f == 0 { return whole; }
+    if f < 10 { return whole + ".0" + f.to_string(); }
+    whole + "." + f.to_string()
+}
+fn unitmap(n) { if n == 0 { return #{}; } #{"0": amount(n)} }
+fn parked(entries, owner) {
+    let total = 0;
+    let sources = [];
+    check(type_of(entries) == "array" && entries.len <= 32, "invalid spend batch");
+    for item in entries {
+        let d = item.data;
+        check(d.amount.len == 1 && d.amount.contains("0"), "base unit only");
+        check(type_of(item.link_hash) == "string" && d.source == item.link_hash, "spend source mismatch");
+        check(get_spend_links_author(item.link_hash) == owner, "wrong spend owner");
+        let n = minor(d.amount["0"]);
+        check(n > 0, "zero spend");
+        check(!sources.contains(d.source), "duplicate source");
+        total += n;
+        check(total <= 120000000, "spend exceeds bound");
+        sources.push(d.source);
+    }
+    #{total: total, sources: sources}
+}
+// Compare only the agreed fields; schemas forbid additional fields.
+fn same_terms(a, b) {
+    a.provider == b.provider && a.borrower == b.borrower &&
+    a.executor == b.executor && a.capacity_minor == b.capacity_minor &&
+    a.duration_seconds == b.duration_seconds &&
+    a.commitment_bps == b.commitment_bps && a.borrowing_bps == b.borrowing_bps &&
+    a.start_timestamp == b.start_timestamp && a.service_period_seconds == b.service_period_seconds
+}
+fn bounded_int(n, lo, hi) { type_of(n) == "i64" && n >= lo && n <= hi }
+fn command(entry, borrower, now, seq, op, terms) {
+    check(type_of(entry.link_hash) == "string", "command link required");
+    check(get_spend_links_author(entry.link_hash) == borrower, "wrong command author");
+    let c = entry.data;
+    check(c.operation == op && bounded_int(c.expected_seq, 0, 2147483646) && c.expected_seq == seq, "stale or invalid command");
+    check(type_of(c.valid_until) == "string" && is_before(now, c.valid_until), "expired command");
+    check(same_terms(c.terms, terms), "command terms mismatch");
+    c
+}
+// Whole seconds elapsed from a fixed origin, capped at the contractual term.
+// Binary search uses registered deterministic timestamp helpers; no wall clock.
+fn elapsed(start, now, term) {
+    check(!is_before(now, start), "execution before start");
+    let low = 0;
+    let high = term;
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        if is_before(seconds_before(now, mid.to_string()), start) { high = mid - 1; }
+        else { low = mid; }
+    }
+    low
+}
+
+// The v1.0.3 host normalizes RFC3339 to UTC with zero, three, or six
+// fraction digits. Do not use lexical timestamp ordering or floating point.
+fn fraction_us(c) {
+    check(c.len >= 20 && c.len <= 27 && c[c.len-1] == 'Z' &&
+        c[4] == '-' && c[7] == '-' && c[10] == 'T' &&
+        c[13] == ':' && c[16] == ':', "unsupported canonical timestamp");
+    if c.len == 20 { return 0; }
+    check(c.len >= 22 && c[19] == '.', "bad timestamp fraction");
+    let n = 0;
+    for i in 20..(c.len-1) {
+        check("0123456789".contains(c[i]), "bad timestamp digit");
+        n = n * 10 + parse_int(c[i].to_string());
+    }
+    for i in (c.len-21)..6 { n *= 10; }
+    n
+}
+fn elapsed_us(start, now, term) {
+    let whole = elapsed(start, now, term);
+    let delta = fraction_us(now) - fraction_us(start);
+    if delta < 0 { delta += 1000000; }
+    if whole == term { return term * 1000000; }
+    whole * 1000000 + delta
+}
+// Store the fractional numerator in two limbs, each safe in JSON and JS.
+// Never multiply a full-year microsecond interval by the weighted rate.
+fn accrue(s, rate, dt_us, den) {
+    check(dt_us >= 0 && dt_us <= 31536000000000, "invalid accrual interval");
+    let low = rate * (dt_us % 1000000) + s.remainder_us;
+    let high = rate * (dt_us / 1000000) + s.remainder + low / 1000000;
+    s.fees += high / den;
+    s.remainder = high % den;
+    s.remainder_us = low % 1000000;
+    s
+}
+check(type_of(1) == "i64", "facility requires 64-bit Rhai integers");
+let DEN = 315360000000; // 365*86400*10000
+let terms = inputs.terms.data;
+let cap = terms.capacity_minor;
+let term = terms.duration_seconds;
+let cr = terms.commitment_bps;
+let br = terms.borrowing_bps;
+check(type_of(cap) == "i64" && cap > 0 && cap <= 100000000, "invalid capacity");
+check(type_of(term) == "i64" && term > 0 && term <= 31536000, "invalid duration");
+check(type_of(cr) == "i64" && type_of(br) == "i64" && cr >= 0 && br >= cr && br <= 2000, "invalid rates");
+check(terms.provider != terms.borrower, "distinct parties required");
+check(executor_pub_key == terms.executor, "wrong executor");
+let service = terms.service_period_seconds;
+check(bounded_int(service, 0, term) && (service == 0 || service >= 60), "invalid servicing period");
+let now = seconds_before(executed_timestamp, "0");
+let start = seconds_before(terms.start_timestamp, "0");
+let t = elapsed_us(start, now, term);
+let maturity = term * 1000000;
+let service_us = service * 1000000;
+let op = inputs.operation.data;
+let provider = parked(consumed_inputs.provider_spender_allocations, terms.provider);
+let payment = parked(consumed_inputs.borrower_spender_allocations, terms.borrower);
+let commands = consumed_inputs.borrower_withdrawer;
+check(type_of(commands) == "array" && commands.len <= 1, "invalid command batch");
+check(type_of(inputs.previous_execution) == "map" && inputs.previous_execution.contains("data"), "previous execution input required");
+let prev = inputs.previous_execution.data;
+let max_fees = (cap * br + 9999) / 10000;
+let s = #{state_version: 3, agreement: ea_id, terms: terms, seq: 0, principal: 0, reserve: 0, fees: 0, fees_paid_total: 0, remainder: 0, remainder_us: 0, last_elapsed_us: 0, service_due_total: 0, service_boundary_us: 0, last_timestamp: now, status: "unfunded"};
+let old_source = ();
+if prev != () {
+    check(type_of(prev) == "map" && prev.contains("output") && type_of(prev.id) == "string", "invalid predecessor");
+    s = prev.output.carryover;
+    check(type_of(s) == "map" && s.state_version == 3 && s.agreement == ea_id && same_terms(s.terms, terms), "incompatible predecessor or terms");
+    old_source = prev.id;
+    let lock = prev.output.locked ?? #{};
+    check(lock.len <= 1 && (lock.len == 0 || lock.contains("0")), "bad prior lock");
+    check(minor(lock["0"] ?? "0") == s.reserve, "prior lock mismatch");
+    check(!is_before(now, s.last_timestamp), "time regression");
+    check(t >= s.last_elapsed_us, "elapsed regression");
+    check(s.status != "closed", "facility closed");
+    check(bounded_int(s.seq, 1, 2147483646) && bounded_int(s.principal, 0, cap) &&
+        bounded_int(s.reserve, 0, cap) && bounded_int(s.fees, 0, max_fees) &&
+        bounded_int(s.fees_paid_total, 0, max_fees) && s.fees + s.fees_paid_total <= max_fees &&
+        bounded_int(s.remainder, 0, DEN - 1) && bounded_int(s.remainder_us, 0, 999999) &&
+        bounded_int(s.last_elapsed_us, 0, maturity) && bounded_int(s.service_due_total, 0, s.fees + s.fees_paid_total) &&
+        bounded_int(s.service_boundary_us, 0, s.last_elapsed_us), "bad prior state");
+    check((service_us == 0 && s.service_boundary_us == 0 && s.service_due_total == 0) ||
+        (service_us > 0 && s.service_boundary_us % service_us == 0), "invalid servicing state");
+    check(s.last_elapsed_us == elapsed_us(start, seconds_before(s.last_timestamp, "0"), term), "prior elapsed mismatch");
+    if s.status == "active" { check(s.reserve + s.principal == cap && s.last_elapsed_us < maturity, "prior reserve invariant"); }
+    else { check(s.status == "overdue" && s.reserve == 0 && s.last_elapsed_us == maturity && s.remainder == 0 && s.remainder_us == 0 && s.principal + s.fees > 0, "bad prior status"); }
+}
+let old_reserve = s.reserve;
+let to_provider = 0;
+let to_borrower = 0;
+let draw = 0;
+let fees_paid = 0;
+let principal_paid = 0;
+let release = 0;
+let refund = 0;
+
+if s.status == "unfunded" {
+    check(op == "activate" && t < maturity, "activation required before maturity");
+    check(provider.total == cap && payment.total == 0, "exact provider funding required");
+    check(commands.len == 1, "borrower activation consent required");
+    let cmd = command(commands[0], terms.borrower, now, 0, "activate", terms);
+    check(bounded_int(cmd.amount_minor, 0, 0), "invalid activation consent");
+    s.reserve = cap;
+    s.status = "active";
+} else {
+    check(provider.total == 0, "no further provider funding");
+    // Bound: cap<=1e8, rate<=2000, dt<=31536000; numerator <=6.3072e18 + DEN.
+    if s.status == "active" {
+        let cursor = s.last_elapsed_us;
+        let rate = (cap - s.principal) * cr + s.principal * br;
+        // Snapshot cumulative whole-cent fees at the latest completed fixed
+        // service period. No loops over missed periods; prior principal was
+        // constant throughout this interval. Payments already made count.
+        if service_us > 0 {
+            let boundary = (t / service_us) * service_us;
+            if boundary > cursor {
+                s = accrue(s, rate, boundary - cursor, DEN);
+                s.service_boundary_us = boundary;
+                s.service_due_total = s.fees + s.fees_paid_total;
+                cursor = boundary;
+            }
+        }
+        s = accrue(s, rate, t - cursor, DEN);
+        if t == maturity {
+            if s.remainder > 0 || s.remainder_us > 0 { s.fees += 1; s.remainder = 0; s.remainder_us = 0; }
+            release = s.reserve;
+            to_provider += release;
+            s.reserve = 0;
+            s.status = "overdue";
+        }
+    }
+    if op == "draw" {
+        check(s.status == "active" && t < maturity, "draw unavailable at maturity");
+        check(payment.total == 0 && commands.len == 1, "one borrower draw consent required");
+        check(s.fees_paid_total >= s.service_due_total, "fee servicing arrears: draw suspended");
+        let cmd = command(commands[0], terms.borrower, now, s.seq, "draw", terms);
+        draw = cmd.amount_minor;
+        check(type_of(draw) == "i64" && draw > 0 && draw <= s.reserve, "draw exceeds available liquidity");
+        s.principal += draw;
+        s.reserve -= draw;
+        to_borrower += draw;
+    } else if op == "repay" {
+        check(commands.len == 0 && payment.total > 0, "repayment requires borrower funds only");
+        let due = s.fees + s.principal;
+        let applied = if payment.total < due { payment.total } else { due };
+        refund = payment.total - applied;
+        to_borrower += refund;
+        fees_paid = if applied < s.fees { applied } else { s.fees };
+        principal_paid = applied - fees_paid;
+        s.fees -= fees_paid;
+        s.fees_paid_total += fees_paid;
+        s.principal -= principal_paid;
+        to_provider += fees_paid;
+        if s.status == "active" { s.reserve += principal_paid; }
+        else { to_provider += principal_paid; }
+    } else if op == "checkpoint" {
+        check(commands.len == 0 && payment.total == 0, "checkpoint cannot consume funds or requests");
+        check(t > s.last_elapsed_us, "checkpoint must advance contractual time");
+    } else { throw "unsupported operation"; }
+}
+if s.status == "overdue" && s.principal == 0 && s.fees == 0 { s.status = "closed"; }
+s.last_elapsed_us = t;
+s.last_timestamp = now;
+check(s.seq < 2147483647, "sequence exhausted");
+s.seq += 1;
+if s.status == "active" { check(s.reserve + s.principal == cap, "reserve invariant"); }
+else { check(s.reserve == 0, "mature facility cannot retain reserve"); }
+check(s.fees + s.fees_paid_total <= max_fees && s.principal >= 0 && s.principal <= cap && s.remainder >= 0 && s.remainder < DEN && s.remainder_us >= 0 && s.remainder_us < 1000000 && s.service_due_total <= s.fees + s.fees_paid_total, "post-state bounds");
+check(old_reserve + provider.total + payment.total == s.reserve + to_provider + to_borrower, "conservation failure");
+let sources = provider.sources;
+for source in payment.sources { check(!sources.contains(source), "duplicate spend source"); sources.push(source); }
+if old_reserve > 0 { check(!sources.contains(old_source), "duplicate predecessor source"); sources.push(old_source); }
+let allocations = [];
+if to_provider > 0 { allocations.push(#{receiver: terms.provider, amounts: unitmap(to_provider), sources: sources}); }
+if to_borrower > 0 { allocations.push(#{receiver: terms.borrower, amounts: unitmap(to_borrower), sources: sources}); }
+if allocations.len == 0 && provider.total + payment.total > 0 {
+    allocations.push(#{receiver: terms.provider, amounts: #{}, sources: sources});
+}
+let out = #{unyt_allocation: allocations, carryover: s, computed_values: #{
+    status: s.status, sequence: s.seq, principal_minor: s.principal,
+    available_minor: s.reserve, fees_due_minor: s.fees, fee_remainder: s.remainder, fee_remainder_us: s.remainder_us,
+    service_due_total_minor: s.service_due_total,
+    service_arrears_minor: if s.service_due_total > s.fees_paid_total { s.service_due_total - s.fees_paid_total } else { 0 },
+    service_boundary_us: s.service_boundary_us,
+    drawn_minor: draw, fees_paid_minor: fees_paid, principal_paid_minor: principal_paid,
+    released_minor: release, refunded_minor: refund, fees_paid_total_minor: s.fees_paid_total, elapsed_seconds: t / 1000000, elapsed_microseconds: t,
+    drawable_minor: if s.status == "active" && s.fees_paid_total >= s.service_due_total { s.reserve } else { 0 }
+}};
+if s.reserve > 0 { out.locked = unitmap(s.reserve); }
+return #{output: out};
+================ END FILE: library/liquidity_commitment_facility/execution_code.rhai ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/other_options.json ================
+Git blob: 5ff635b3800a1ed834ed41b76f1c54802c56e746; original byte count: 198
+
+{
+  "one_time_run": false,
+  "aggregate_execution": true,
+  "tags": [
+    {
+      "Public": "liquidity"
+    },
+    {
+      "Public": "credit"
+    }
+  ],
+  "permissions": {
+    "Default": null
+  }
+}
+================ END FILE: library/liquidity_commitment_facility/other_options.json ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/output_signature.json ================
+Git blob: 97f4daa7b9f76f25c3a906301825c9295c0946c9; original byte count: 8315
+
+{
+  "type": "object",
+  "properties": {
+    "unyt_allocation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "receiver": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "amounts": {
+            "type": "object",
+            "properties": {
+              "0": {
+                "type": "string",
+                "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+              }
+            },
+            "additionalProperties": false
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 65,
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "receiver",
+          "amounts",
+          "sources"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 2
+    },
+    "locked": {
+      "type": "object",
+      "properties": {
+        "0": {
+          "type": "string",
+          "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "0"
+      ]
+    },
+    "carryover": {
+      "type": "object",
+      "properties": {
+        "state_version": {
+          "const": 3
+        },
+        "agreement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "terms": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "borrower": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "executor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "capacity_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            },
+            "commitment_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "borrowing_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "start_timestamp": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "duration_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 31536000
+            },
+            "service_period_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 31536000
+            }
+          },
+          "required": [
+            "provider",
+            "borrower",
+            "executor",
+            "capacity_minor",
+            "commitment_bps",
+            "borrowing_bps",
+            "start_timestamp",
+            "duration_seconds",
+            "service_period_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "principal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "reserve": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "fees_paid_total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "remainder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 315359999999
+        },
+        "last_timestamp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "overdue",
+            "closed"
+          ]
+        },
+        "last_elapsed_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000000000
+        },
+        "remainder_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999
+        },
+        "service_due_total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "service_boundary_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000000000
+        }
+      },
+      "required": [
+        "state_version",
+        "agreement",
+        "terms",
+        "seq",
+        "principal",
+        "reserve",
+        "fees",
+        "fees_paid_total",
+        "remainder",
+        "last_timestamp",
+        "status",
+        "last_elapsed_us",
+        "remainder_us",
+        "service_due_total",
+        "service_boundary_us"
+      ],
+      "additionalProperties": false
+    },
+    "computed_values": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "overdue",
+            "closed"
+          ]
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "principal_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "available_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees_due_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "fee_remainder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 315359999999
+        },
+        "drawn_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "fees_paid_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "principal_paid_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "released_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        },
+        "elapsed_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000
+        },
+        "refunded_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000000
+        },
+        "fees_paid_total_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "fee_remainder_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999
+        },
+        "service_due_total_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "service_arrears_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000000
+        },
+        "service_boundary_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000000000
+        },
+        "elapsed_microseconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31536000000000
+        },
+        "drawable_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000
+        }
+      },
+      "required": [
+        "status",
+        "sequence",
+        "principal_minor",
+        "available_minor",
+        "fees_due_minor",
+        "fee_remainder",
+        "drawn_minor",
+        "fees_paid_minor",
+        "principal_paid_minor",
+        "released_minor",
+        "elapsed_seconds",
+        "refunded_minor",
+        "fees_paid_total_minor",
+        "fee_remainder_us",
+        "service_due_total_minor",
+        "service_arrears_minor",
+        "service_boundary_us",
+        "elapsed_microseconds",
+        "drawable_minor"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "unyt_allocation",
+    "carryover",
+    "computed_values"
+  ],
+  "additionalProperties": false
+}
+================ END FILE: library/liquidity_commitment_facility/output_signature.json ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/runtime_input_signature.json ================
+Git blob: f29c9f46661b055c36c0b3e6511bc0f457ea7c9e; original byte count: 7453
+
+{
+  "type": "object",
+  "properties": {
+    "consumed_inputs": {
+      "type": "object",
+      "properties": {
+        "borrower_withdrawer": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "activate",
+                  "draw"
+                ]
+              },
+              "expected_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2147483646
+              },
+              "amount_minor": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000000
+              },
+              "valid_until": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "terms": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "borrower": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "executor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "capacity_minor": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100000000
+                  },
+                  "commitment_bps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2000
+                  },
+                  "borrowing_bps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2000
+                  },
+                  "start_timestamp": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "duration_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 31536000
+                  },
+                  "service_period_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 31536000
+                  }
+                },
+                "required": [
+                  "provider",
+                  "borrower",
+                  "executor",
+                  "capacity_minor",
+                  "commitment_bps",
+                  "borrowing_bps",
+                  "start_timestamp",
+                  "duration_seconds",
+                  "service_period_seconds"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "operation",
+              "expected_seq",
+              "amount_minor",
+              "valid_until",
+              "terms"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 1
+        },
+        "provider_spender_allocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "object",
+                "properties": {
+                  "0": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+                  }
+                },
+                "required": [
+                  "0"
+                ],
+                "additionalProperties": false
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "amount",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32
+        },
+        "borrower_spender_allocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "type": "object",
+                "properties": {
+                  "0": {
+                    "type": "string",
+                    "pattern": "^[0-9]{1,7}(\\.[0-9]{1,18})?$"
+                  }
+                },
+                "required": [
+                  "0"
+                ],
+                "additionalProperties": false
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "amount",
+              "source"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "provider_spender_allocations",
+        "borrower_spender_allocations",
+        "borrower_withdrawer"
+      ],
+      "additionalProperties": false
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "terms": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "borrower": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "executor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "capacity_minor": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000000
+            },
+            "commitment_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "borrowing_bps": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "start_timestamp": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "duration_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 31536000
+            },
+            "service_period_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 31536000
+            }
+          },
+          "required": [
+            "provider",
+            "borrower",
+            "executor",
+            "capacity_minor",
+            "commitment_bps",
+            "borrowing_bps",
+            "start_timestamp",
+            "duration_seconds",
+            "service_period_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "previous_execution": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "activate",
+            "draw",
+            "repay",
+            "checkpoint"
+          ]
+        }
+      },
+      "required": [
+        "terms",
+        "operation",
+        "previous_execution"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "consumed_inputs",
+    "inputs"
+  ],
+  "additionalProperties": false
+}
+================ END FILE: library/liquidity_commitment_facility/runtime_input_signature.json ================
+
+
+================ AUDIT SECTION 2: 02_integration_tests_and_tools.txt ================
+
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 2/4
+NATIVE ENGINE, FULL-ARC CONDUCTOR TESTS AND DEPLOYMENT TOOLS
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Native and conductor fixtures are not yet compiled or executed. Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+================ BEGIN FILE: integration/install.py ================
+Git blob: de240496cc7bfbb3ecc105025fdafeb64a173347; original byte count: 2387
+
+#!/usr/bin/env python3
+"""Install v0.3 fixtures into an exact Unyt development checkout without overwrites."""
+import argparse
+from pathlib import Path
+import subprocess
+
+PIN = "5df508cf45b305ff94bf37577b9fc22d78cdf913"
+ROOT = Path(__file__).resolve().parents[1]
+NAME = "liquidity_commitment_facility"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    args = parser.parse_args()
+    app = args.app.resolve()
+    try:
+        head = subprocess.check_output(["git", "-C", str(app), "rev-parse", "HEAD"], text=True).strip()
+        if head != PIN:
+            raise ValueError(f"wrong Unyt commit: {head}; expected {PIN}")
+        library = app / "smart_agreement_library/library"
+        if not library.is_dir():
+            raise ValueError("initialise the upstream library submodule first")
+        native = app / "crates/rave_engine/src/rhai_engine/tests"
+        sweet = app / "sweettest/tests/lib_raves"
+        src = ROOT / "library" / NAME
+        writes = {}
+        for f in src.rglob("*"):
+            if f.is_file():
+                writes[library / NAME / f.relative_to(src)] = f.read_bytes()
+        for folder, sub, module in [(native, "rave_engine", "pub mod"), (sweet, "sweettest", "mod")]:
+            mod = folder / "mod.rs"
+            prior = mod.read_bytes()
+            writes[folder / (NAME + ".rs")] = (ROOT / "integration" / sub / (NAME + ".rs")).read_bytes()
+            declaration = f"{module} {NAME};".encode()
+            if not any(line.strip() == declaration for line in prior.splitlines()):
+                writes[mod] = prior.rstrip(b"\n") + b"\n" + declaration + b"\n"
+        for target, data in writes.items():
+            if target.name != "mod.rs" and target.exists() and target.read_bytes() != data:
+                raise ValueError(f"conflicting file; back up and use a fresh checkout: {target}")
+        for target, data in writes.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists() or target.read_bytes() != data:
+                target.write_bytes(data)
+        print("Installed fixtures. Run native tests, then the full-arc test; nothing has been deployed.")
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        parser.exit(2, f"install refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
+================ END FILE: integration/install.py ================
+
+================ BEGIN FILE: integration/rave_engine/liquidity_commitment_facility.rs ================
+Git blob: 037637e9f75ae6875769928cedf0419dfe7773f8; original byte count: 16901
+
+//! Copy into crates/rave_engine/src/rhai_engine/tests/ and add the module
+//! to tests/mod.rs. Targets Unyt v1.0.3. Native engine smoke tests, not conductor validation.
+//! Host records are mocked; the actual Rhai script, engine and schema validator are used.
+use super::{parked_spend, shipped_template, shipped_template_file, zome_info};
+use crate::json_schema_validator::{validate_json_schema, validate_rave_inputs};
+use crate::rhai_engine::{PresetVariables, RhaiEngine};
+use crate::types::{LinkTypes, UnitMap};
+use crate::types::entries::rave::parked_link::ParkedData;
+use ::hdk::hdk::set_hdk;
+use ::hdk::prelude::MockHdkT;
+use hdi::prelude::*;
+use serde_json::{json, Value};
+
+const START: i64 = 1_800_000_000_000_000;
+const YEAR: i64 = 31_536_000;
+const TEMPLATE: &str = "liquidity_commitment_facility";
+
+fn agent(seed: u8) -> AgentPubKey { AgentPubKey::from_raw_36(vec![seed;36]) }
+fn hash(seed: u8) -> ActionHash { ActionHash::from_raw_36(vec![seed;36]) }
+fn time(seconds: i64) -> Timestamp { Timestamp::from_micros(START + seconds * 1_000_000) }
+fn terms() -> Value {
+    json!({"provider":agent(1).to_string(),"borrower":agent(2).to_string(),
+        "executor":agent(94).to_string(),"capacity_minor":10000000,
+        "commitment_bps":100,"borrowing_bps":600,"duration_seconds":YEAR,
+        "start_timestamp":time(0).to_string(),"service_period_seconds":0})
+}
+fn command_record(author: u8, seq: u32, command: &Value) -> Record {
+    let tag = ParkedData {ct_role_id:"borrower_withdrawer".into(),amount:None,
+        payload:json!({"borrower_withdrawer":command})};
+    let index = LinkTypes::iter().position(|v|v==LinkTypes::ParkedData).unwrap() as u8;
+    let action: Action = TypedAction {
+        header: ActionHeader {author:agent(author),timestamp:time(0),action_seq:seq,
+            prev_action:Some(hash(80))},
+        data: CreateLinkData {base_address:hash(90).into(),target_address:agent(94).into(),
+            zome_index:0.into(),link_type:index.into(),tag:LinkTag(rmp_serde::to_vec(&(tag,true)).unwrap())}
+    }.into();
+    Record::new(SignedActionHashed::new_unchecked(action,Signature([0;64])),RecordEntry::NA)
+}
+fn mock_records(records: Vec<Record>) {
+    let mut mock=MockHdkT::new();
+    mock.expect_zome_info().returning(|_|Ok(zome_info()));
+    mock.expect_must_get_valid_record().returning(move |input| {
+        Ok(records.iter().find(|r|r.action_address()==&input.0).expect("unexpected record fetch").clone())
+    });
+    mock.expect_trace().returning(|_|Ok(()));
+    set_hdk(mock);
+}
+fn spend(owner:u8, seq:u32, amount:&str)->Record {
+    parked_spend(owner,seq,hash(81),time(0),UnitMap::from(vec![(0,amount)]),
+        UnitMap::new(),hash(90))
+}
+fn allocation(record:&Record,amount:&str)->Value {
+    let source=record.action_address().to_string();
+    json!({"data":{"amount":{"0":amount},"source":source},"link_hash":source})
+}
+fn cmd(op:&str,seq:i64,n:i64,deadline:i64)->Value {
+    json!({"operation":op,"expected_seq":seq,"amount_minor":n,
+        "valid_until":time(deadline).to_string(),"terms":terms()})
+}
+fn command_input(record:&Record,c:Value)->Value {
+    json!({"data":c,"link_hash":record.action_address().to_string()})
+}
+fn input(op:&str,prev:Value,provider:Vec<Value>,payment:Vec<Value>,commands:Vec<Value>)->Value {
+    json!({"inputs":{"terms":{"data":terms()},"previous_execution":{"data":prev},"operation":{"data":op}},
+        "consumed_inputs":{"provider_spender_allocations":provider,
+            "borrower_spender_allocations":payment,"borrower_withdrawer":commands}})
+}
+fn run(input:&Value,t:i64)->ExternResult<Value> { run_at(input,time(t)) }
+fn run_at(input:&Value,at:Timestamp)->ExternResult<Value> {
+    let script=shipped_template(TEMPLATE);
+    let result=RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
+        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:at}))?;
+    Ok(serde_json::to_value(result.output).unwrap())
+}
+fn checked(input:&Value,t:i64)->Value {
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"runtime_input_signature.json")).unwrap();
+    validate_rave_inputs(&signature,input).expect("runtime schema");
+    let out=run(input,t).expect("Rhai engine execution");
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"output_signature.json")).unwrap();
+    for key in ["computed_values","carryover"] {
+        validate_json_schema(&signature["properties"][key],&out[key]).expect("output sub-schema");
+    }
+    out
+}
+fn prev(seed:u8,out:&Value)->Value {json!({"id":hash(seed).to_string(),"output":out})}
+
+fn activate()->Value {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let request=command_record(2,2,&c);
+    let i=input("activate",Value::Null,vec![allocation(&money,"100000")],vec![],
+        vec![command_input(&request,c)]);
+    mock_records(vec![money,request]);
+    let out=checked(&i,0);
+    assert_eq!(out["locked"]["0"],"100000");
+    assert_eq!(out["carryover"]["principal"],0);
+    out
+}
+
+#[test]
+fn facility_activate_draw_repay_mature_full_native_arc() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    assert_eq!(b["locked"]["0"],"60000");
+    assert_eq!(b["carryover"]["principal"],4_000_000);
+    // At maturity, 3,000 fees plus 40,000 principal are due.
+    // 44,000 paid: release 60,000 reserve + 43,000 to provider, refund 1,000.
+    let money=spend(2,4,"44000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"44000")],vec![]);
+    mock_records(vec![money]);
+    let c=checked(&i,YEAR);
+    assert!(c["locked"].is_null());
+    assert_eq!(c["carryover"]["status"],"closed");
+    assert_eq!(c["computed_values"]["refunded_minor"],100_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"103000");
+    assert_eq!(c["unyt_allocation"][1]["amounts"]["0"],"1000");
+    let i=input("checkpoint",prev(32,&c),vec![],vec![],vec![]);
+    assert!(run(&i,YEAR+1).is_err());
+}
+
+#[test]
+fn facility_rejects_wrong_author_stale_expired_and_changed_terms() {
+    let a=activate();
+    for (author,seq,deadline,change) in [(3,1,60,false),(2,0,60,false),(2,1,1,false),(2,1,60,true)] {
+        let mut c=cmd("draw",seq,100,deadline);
+        if change {c["terms"]["borrowing_bps"]=json!(1);}
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        assert!(run(&i,1).is_err());
+    }
+}
+#[test]
+fn facility_rejects_source_mismatch_missing_predecessor_and_bad_state() {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,2,&c);
+    let mut bad=allocation(&money,"100000");
+    bad["data"]["source"]=json!(hash(50).to_string());
+    let i=input("activate",Value::Null,vec![bad],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![money,req]);
+    assert!(run(&i,0).is_err());
+    let mut a=activate();
+    let mut i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    i["inputs"].as_object_mut().unwrap().remove("previous_execution");
+    assert!(run(&i,1).is_err());
+    a["carryover"]["fees_paid_total"]=json!(20_000_001);
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    assert!(run(&i,1).is_err());
+}
+
+fn with_terms(mut i:Value, terms:&Value)->Value {
+    i["inputs"]["terms"]["data"]=terms.clone();
+    i
+}
+fn activation_for(terms:&Value, at:Timestamp)->Value {
+    let money=spend(1,1,"100000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=terms.clone();
+    let request=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"100000")],
+        vec![],vec![command_input(&request,c)]),terms);
+    mock_records(vec![money,request]);
+    run_at(&i,at).expect("activation")
+}
+#[test]
+fn facility_subsecond_draw_repay_preserves_exact_numerator() {
+    let a=activate();
+    let c=cmd("draw",1,10_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=run_at(&i,Timestamp::from_micros(START+100)).expect("subsecond draw");
+    let money=spend(2,4,"100000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"100000")],vec![]);
+    mock_records(vec![money]);
+    let out=run_at(&i,Timestamp::from_micros(START+900000)).expect("subsecond repayment");
+    let s=&out["carryover"];
+    let total=(s["fees"].as_i64().unwrap()+s["fees_paid_total"].as_i64().unwrap()) as i128 *315_360_000_000_000_000i128
+        +s["remainder"].as_i64().unwrap() as i128*1_000_000+s["remainder_us"].as_i64().unwrap() as i128;
+    assert_eq!(total,1_000_000_000i128*100+6_000_000_000i128*899900);
+    assert_eq!(s["principal"],0);
+}
+#[test]
+fn facility_timestamp_fraction_rollover_and_maturity() {
+    let mut t=terms();
+    t["start_timestamp"]=json!(Timestamp::from_micros(START+900000).to_string());
+    let a=activation_for(&t,Timestamp::from_micros(START+900000));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let out=run_at(&i,Timestamp::from_micros(START+1_100_000)).expect("fraction rollover");
+    assert_eq!(out["computed_values"]["elapsed_microseconds"],200000);
+}
+#[test]
+fn facility_service_arrears_suspend_and_repayment_cures() {
+    let mut t=terms();
+    t["service_period_seconds"]=json!(2_592_000);
+    let a=activation_for(&t,time(0));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let b=checked(&i,2_592_000);
+    assert_eq!(b["computed_values"]["service_arrears_minor"],8219);
+    assert_eq!(b["computed_values"]["drawable_minor"],0);
+    let mut c=cmd("draw",2,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(31,&b),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let e=run(&i,2_592_000).expect_err("arrears must suspend draws");
+    assert!(format!("{e:?}").contains("fee servicing arrears"),"{e:?}");
+    let money=spend(2,4,"82.19");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"82.19")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,2_592_000);
+    assert_eq!(d["computed_values"]["service_arrears_minor"],0);
+    assert_eq!(d["computed_values"]["drawable_minor"],10_000_000);
+    let mut c=cmd("draw",3,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,5,&c);
+    let i=with_terms(input("draw",prev(32,&d),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let out=checked(&i,2_592_000);
+    assert_eq!(out["carryover"]["principal"],100);
+}
+
+#[test]
+fn facility_checkpoint_maturity_then_overdue_repay() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let i=input("checkpoint",prev(31,&b),vec![],vec![],vec![]);
+    let c=checked(&i,YEAR);
+    assert_eq!(c["carryover"]["status"],"overdue");
+    assert_eq!(c["carryover"]["principal"],4_000_000);
+    assert_eq!(c["carryover"]["fees"],300_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"60000");
+    assert!(c["locked"].is_null());
+    let money=spend(2,4,"43000");
+    let i=input("repay",prev(32,&c),vec![],vec![allocation(&money,"43000")],vec![]);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR+1);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"43000");
+    assert_eq!(d["carryover"]["fees_paid_total"],300_000);
+}
+
+fn refused(i:&Value,t:i64,reason:&str) {
+    let e=run(i,t).expect_err("operation must be refused");
+    assert!(format!("{e:?}").contains(reason),"expected {reason}, got {e:?}");
+}
+
+#[test]
+fn facility_adversarial_draw_refusals_are_specific() {
+    let a=activate();
+    for (author,seq,deadline,n,t,reason) in [
+        (3,1,60,100,1,"wrong command author"),
+        (2,0,60,100,1,"stale or invalid command"),
+        (2,1,1,100,1,"expired command"),
+        (2,1,60,0,1,"draw exceeds available liquidity"),
+        (2,1,60,10_000_001,1,"draw exceeds available liquidity"),
+        (2,1,YEAR+1,100,YEAR,"draw unavailable at maturity"),
+    ] {
+        let c=cmd("draw",seq,n,deadline);
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        refused(&i,t,reason);
+    }
+}
+
+#[test]
+fn facility_adversarial_spend_inputs_are_refused() {
+    let a=activate();
+    let money=spend(2,4,"1");
+    let entry=allocation(&money,"1");
+    let mut wrong_unit=entry.clone();
+    wrong_unit["data"]["amount"]=json!({"1":"1"});
+    let mut fractional=entry.clone();
+    fractional["data"]["amount"]=json!({"0":"0.001"});
+    let mut zero=entry.clone();
+    zero["data"]["amount"]=json!({"0":"0"});
+    let mut negative=entry.clone();
+    negative["data"]["amount"]=json!({"0":"-1"});
+    let mut wrong_source=entry.clone();
+    wrong_source["data"]["source"]=json!(hash(50).to_string());
+    for (entries,reason) in [
+        (vec![wrong_unit],"base unit only"),
+        (vec![fractional],"sub-cent amount unsupported"),
+        (vec![zero],"zero spend"),
+        (vec![negative],"invalid amount digit"),
+        (vec![wrong_source],"spend source mismatch"),
+        (vec![entry.clone(),entry.clone()],"duplicate source"),
+        (vec![entry.clone();33],"invalid spend batch"),
+    ] {
+        mock_records(vec![money.clone()]);
+        let i=input("repay",prev(30,&a),vec![],entries,vec![]);
+        refused(&i,1,reason);
+    }
+    // These deliberately altered input values exercise script checks, not
+    // the integrity zome's separate authoritative link-data re-derivation.
+}
+
+#[test]
+fn facility_adversarial_predecessor_corruption_is_refused() {
+    let a=activate();
+    for (key,value,reason) in [
+        ("state_version",json!(2),"incompatible predecessor or terms"),
+        ("agreement",json!(hash(40).to_string()),"incompatible predecessor or terms"),
+        ("principal",json!(10_000_001),"bad prior state"),
+        ("remainder_us",json!(1_000_000),"bad prior state"),
+        ("service_due_total",json!(1),"bad prior state"),
+        ("last_elapsed_us",json!(1),"prior elapsed mismatch"),
+    ] {
+        let mut corrupt=a.clone();
+        corrupt["carryover"][key]=value;
+        let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+        refused(&i,1,reason);
+    }
+    let mut corrupt=a.clone();
+    corrupt["locked"]["0"]=json!("99999");
+    let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+    refused(&i,1,"prior lock mismatch");
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    refused(&i,0,"checkpoint must advance contractual time");
+    refused(&i,-1,"execution before start");
+}
+
+#[test]
+fn facility_maximum_valid_spend_batch_runs_under_default_budget() {
+    let records:Vec<Record>=(1..=32).map(|n|spend(1,n,"3125")).collect();
+    let funding=records.iter().map(|r|allocation(r,"3125")).collect();
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,40,&c);
+    let i=input("activate",Value::Null,funding,vec![],vec![command_input(&req,c)]);
+    let mut all=records; all.push(req);
+    mock_records(all);
+    let a=checked(&i,0);
+    assert_eq!(a["locked"]["0"],"100000");
+    assert_eq!(a["unyt_allocation"][0]["sources"].as_array().unwrap().len(),32);
+}
+
+#[test]
+fn facility_maximum_contractual_fee_and_full_refund_boundary() {
+    let mut t=terms();
+    t["capacity_minor"]=json!(100_000_000);
+    t["commitment_bps"]=json!(2000);
+    t["borrowing_bps"]=json!(2000);
+    let money=spend(1,1,"1000000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"1000000")],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![money,req]);
+    let a=checked(&i,0);
+    let mut c=cmd("draw",1,100_000_000,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let money=spend(2,4,"1200000");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"1200000")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["computed_values"]["fees_paid_total_minor"],20_000_000);
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"1200000");
+    assert_eq!(d["computed_values"]["refunded_minor"],0);
+}
+================ END FILE: integration/rave_engine/liquidity_commitment_facility.rs ================
+
+================ BEGIN FILE: integration/sweettest/liquidity_commitment_facility.rs ================
+Git blob: db68ac1bb48e064abb97aed553685be45761e854; original byte count: 8923
+
+//! Full-arc conductor regression: real balance spends, consumed commands,
+//! locked reserve, deposits and maturity. Targets v1.0.3; not yet executed.
+use sweettest::prelude::*;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn clock_us() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros().try_into().unwrap()
+}
+
+async fn run(executor:&UnytAgent,ea:&ActionHash,inputs:Value)->Result<(RAVE,ActionHashB64)> {
+    let (r,h)=executor.execute_rave(RAVEExecuteInputs{
+        executor_inputs:inputs,ea_id:ea.clone(),links:vec![],
+        global_definition:definition_in_force(executor).await?,
+        lane_definitions:vec![],strategy:GetStrategy::Network
+    }).await?.expect();
+    Ok((r,h.into()))
+}
+fn locked(r:&RAVE)->String {
+    r.output.locked.as_ref().and_then(|m|m.get("0")).map(|v|v.to_string()).unwrap_or_else(||"0".into())
+}
+fn state(r:&RAVE)->&Value {r.output.carryover.as_ref().expect("carryover")}
+fn paid(r:&RAVE,receiver:&UnytAgent)->String {
+    let key=receiver.pubkey.to_string();
+    // At most one monetary allocation per receiver in this template.
+    r.output.unyt_allocation.as_ref().into_iter().flatten()
+        .find(|a|a.receiver.to_string()==key)
+        .and_then(|a|a.amounts.get("0")).map(|v|v.to_string()).unwrap_or_else(||"0".into())
+}
+async fn park(who:&UnytAgent,executor:&UnytAgent,ea:&ActionHash,role:&str,amount:&str)->Result<()> {
+    who.create_parked_spend(CreateParkedSpendInput{
+        ea_id:ea.clone(),executor:Some(executor.pubkey.clone()),ct_role_id:Some(role.into()),
+        amount:UnitMap::from(vec![(0,amount)]),spender_payload:json!({}),lane_definitions:vec![]
+    }).await?.expect();
+    Ok(())
+}
+async fn command(who:&UnytAgent,executor:&UnytAgent,ea:&ActionHash,terms:&Value,op:&str,seq:i64,n:i64,deadline:&str)->Result<()> {
+    who.create_parked_link(CreateParkedLinkInput{
+        ea_id:ea.clone(),executor:Some(executor.pubkey.clone()),
+        parked_link_type:ParkedLinkType::ParkedData((ParkedData{
+            ct_role_id:"borrower_withdrawer".into(),amount:None,
+            payload:json!({"borrower_withdrawer":{
+                "operation":op,"expected_seq":seq,"amount_minor":n,
+                "valid_until":deadline,"terms":terms
+            }})
+        },true))
+    }).await?.expect();
+    Ok(())
+}
+async fn balance(who:&UnytAgent)->Result<String> {
+    let ledger=who.get_ledger().await?.result;
+    Ok(ledger.balance.get("0").map(|v|v.to_string()).unwrap_or_else(||"0".into()))
+}
+async fn create_facility(executor:&UnytAgent,provider:&UnytAgent,borrower:&UnytAgent,terms:&Value)->Result<ActionHash> {
+    let mut ct:CodeTemplate=RaveTemplate::load("liquidity_commitment_facility")?.into();
+    ct.version=semver::Version::new(0,3,0);
+    let ct_id=executor.create_code_template(ct).await?.expect();
+    let roles=serde_json::from_value(json!([
+        {"ct_role_id":"provider_spender","display_name":"Provider","description":"Funds reserve","qualification":{"Authorized":[provider.pubkey.to_string()]}},
+        {"ct_role_id":"borrower_spender","display_name":"Borrower payment","description":"Repays","qualification":{"Authorized":[borrower.pubkey.to_string()]}},
+        {"ct_role_id":"borrower_withdrawer","display_name":"Borrower command","description":"Authorises draws","qualification":{"Authorized":[borrower.pubkey.to_string()]}}
+    ]))?;
+    let input_rules=serde_json::from_value(json!([
+        {"name":"provider_spender_allocations","instruction":{"ProvidedBy":"provider_spender"}},
+        {"name":"borrower_spender_allocations","instruction":{"ProvidedBy":"borrower_spender"}},
+        {"name":"borrower_withdrawer","instruction":{"ProvidedBy":"borrower_withdrawer"}},
+        {"name":"terms","instruction":{"Fixed":terms}},
+        {"name":"previous_execution","instruction":{"Custom":"GetPreviousExecution"}},
+        {"name":"operation","instruction":{"ExecutorProvided":null}}
+    ]))?;
+    let agreement=SmartAgreement{
+        title:"Liquidity facility conductor regression".into(),version:semver::Version::new(0,3,0),
+        code_template_id:ct_id,input_rules,roles,
+        executor_rules:ExecutorRules::AuthorizedExecutor(executor.pubkey.clone().into()),
+        tags:vec![],permissions:serde_json::from_value(json!({"Default":null}))?
+    };
+    Ok(executor.create_smart_agreement(agreement).await?.expect())
+}
+
+#[tokio::test(flavor="multi_thread")]
+async fn liquidity_commitment_facility_lifecycle_full_arc()->Result<()> {
+    let mut env=TestEnv::new().await;
+    let mut credit=HashMap::new();credit.insert("0".into(),"100000".into());
+    env.setup_test_env(4,ArcMode::Full,Some(credit),Some(vec![])).await?;
+    let seed=&env.agents[0];let provider=&env.agents[1];let borrower=&env.agents[2];let executor=&env.agents[3];
+
+    // The facility requires balance spends, not newly issued credit. Seed both
+    // parties with collected positive funds via the upstream credit lockbox.
+    let seed_ea=create_lockbox(seed).await?;
+    env.await_consistency().await?;
+    for (receiver,amount) in [(provider,"1000"),(borrower,"100")] {
+        park(seed,seed,&seed_ea,"locker_spender",amount).await?;
+        env.await_consistency().await?;
+        let (_,h)=run(seed,&seed_ea,json!({"unlock":false,"payout_amount":amount,"payout_receiver":receiver.pubkey.to_string()})).await?;
+        env.await_consistency().await?;
+        receiver.create_receipt_from_rave(&h).await?.expect();
+        env.await_consistency().await?;
+    }
+    assert_eq!(balance(provider).await?,"1000");
+    assert_eq!(balance(borrower).await?,"100");
+
+    // Zero rates isolate real ledger conservation from wall-clock variation.
+    // Nonzero fee/time boundaries are covered by the native engine fixture.
+    let start=clock_us();
+    let duration=180i64;
+    let deadline=Timestamp::from_micros(start+duration*1_000_000).to_string();
+    let terms=json!({
+        "provider":provider.pubkey.to_string(),"borrower":borrower.pubkey.to_string(),
+        "executor":executor.pubkey.to_string(),"capacity_minor":100000,
+        "commitment_bps":0,"borrowing_bps":0,"start_timestamp":Timestamp::from_micros(start).to_string(),
+        "duration_seconds":duration,"service_period_seconds":0
+    });
+    let ea=create_facility(executor,provider,borrower,&terms).await?;
+    env.await_consistency().await?;
+    park(provider,executor,&ea,"provider_spender","1000").await?;
+    command(borrower,executor,&ea,&terms,"activate",0,0,&deadline).await?;
+    env.await_consistency().await?;
+    let (a,_)=run(executor,&ea,json!({"operation":"activate"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&a),"1000");assert_eq!(state(&a)["principal"],0);
+    assert_eq!(balance(provider).await?,"0");
+
+    command(borrower,executor,&ea,&terms,"draw",1,40000,&deadline).await?;
+    env.await_consistency().await?;
+    let (b,h)=run(executor,&ea,json!({"operation":"draw"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&b),"600");assert_eq!(paid(&b,borrower),"400");
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(borrower).await?,"500");
+
+    park(borrower,executor,&ea,"borrower_spender","200").await?;
+    env.await_consistency().await?;
+    let (c,_)=run(executor,&ea,json!({"operation":"repay"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&c),"800");assert_eq!(state(&c)["principal"],20000);
+    assert_eq!(balance(borrower).await?,"300");
+
+    command(borrower,executor,&ea,&terms,"draw",3,10000,&deadline).await?;
+    env.await_consistency().await?;
+    let (d,h)=run(executor,&ea,json!({"operation":"draw"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&d),"700");assert_eq!(paid(&d,borrower),"100");
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(borrower).await?,"400");
+
+    // A repayment crosses maturity, paying both the prior reserve and principal
+    // to the provider, with an excess refund to the borrower in the same RAVE.
+    let remaining=(start+duration*1_000_000-clock_us()).max(0);
+    tokio::time::sleep(Duration::from_micros((remaining+1_000_000) as u64)).await;
+    park(borrower,executor,&ea,"borrower_spender","350").await?;
+    env.await_consistency().await?;
+    let (e,h)=run(executor,&ea,json!({"operation":"repay"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(state(&e)["status"],"closed");
+    assert_eq!(locked(&e),"0");assert_eq!(paid(&e,provider),"1000");assert_eq!(paid(&e,borrower),"50");
+    provider.create_receipt_from_rave(&h).await?.expect();
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(provider).await?,"1000");
+    assert_eq!(balance(borrower).await?,"100");
+    assert!(run(executor,&ea,json!({"operation":"checkpoint"})).await.is_err());
+    Ok(())
+}
+================ END FILE: integration/sweettest/liquidity_commitment_facility.rs ================
+
+================ BEGIN FILE: tools/facility_audit.py ================
+Git blob: ee0c85a6e1f3ab78f3d58818ef5522b2957237ab; original byte count: 3911
+
+"""Compare trusted record exports with local v0.3.0 source. Not a chain verifier."""
+import argparse
+import json
+from pathlib import Path
+import struct
+from facility_preflight import build, hash_shape, require, EXAMPLE
+
+
+def unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        require(key not in out, f'duplicate JSON key: {key}')
+        out[key] = value
+    return out
+
+
+def load(path):
+    def reject_constant(value):
+        raise ValueError(f'non-JSON number: {value}')
+    return json.loads(Path(path).read_text(encoding='utf-8'),
+                      object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def exact(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def unit_enum(value, name):
+    # Serde unit variants serialize as strings; old template files use null tags.
+    return name if value == name or exact(value) == exact({name: None}) else value
+
+
+def normal_agreement(value):
+    value = json.loads(exact(value))
+    value['permissions'] = unit_enum(value['permissions'], 'Default')
+    for rule in value['input_rules']:
+        rule['instruction'] = unit_enum(rule['instruction'], 'ExecutorProvided')
+    return value
+
+
+def compare_fields(expected, actual):
+    require(isinstance(actual, dict), 'record export must be an object')
+    for key, value in expected.items():
+        require(key in actual and exact(actual[key]) == exact(value), f'record mismatch: {key}')
+
+
+def msgpack_string(text):
+    raw = text.encode('utf-8')
+    n = len(raw)
+    if n <= 31:
+        head = bytes([0xa0 | n])
+    elif n <= 255:
+        head = b'\xd9' + bytes([n])
+    elif n <= 65535:
+        head = b'\xda' + struct.pack('>H', n)
+    else:
+        head = b'\xdb' + struct.pack('>I', n)
+    return list(head + raw)
+
+
+def expected_template(template_id, directory):
+    directory = Path(directory)
+    hash_shape(template_id, b'\x84\x29\x24')
+    options = load(directory / 'other_options.json')
+    options['permissions'] = unit_enum(options['permissions'], 'Default')
+    # Rust RaveTemplate::load reads the UTF-8 file and rmp_serde::to_vec encodes a string.
+    script = (directory / 'execution_code.rhai').read_bytes().decode('utf-8')
+    return dict(id=template_id, version='0.3.0', execution_engine='Rhai',
+                execution_code=msgpack_string(script), **options,
+                **{name: load(directory / (name + '.json')) for name in
+                   ('agreement_definition_input', 'runtime_input_signature', 'output_signature')})
+
+
+def audit(terms, template_id, agreement_id, agreement, template, directory):
+    hash_shape(agreement_id, b'\x84\x29\x24')
+    expected = normal_agreement(build(terms, template_id, load(Path(directory) / 'agreements/example_agreement_rules.json')))
+    expected['id'] = agreement_id
+    expected['fulfilled'] = False
+    compare_fields(expected, normal_agreement(agreement))
+    observed = dict(template)
+    observed['permissions'] = unit_enum(observed['permissions'], 'Default')
+    observed['execution_engine'] = unit_enum(observed['execution_engine'], 'Rhai')
+    compare_fields(expected_template(template_id, directory), observed)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('terms', type=Path)
+    p.add_argument('template_id')
+    p.add_argument('agreement_id')
+    p.add_argument('agreement_export', type=Path)
+    p.add_argument('template_export', type=Path)
+    a = p.parse_args()
+    try:
+        audit(load(a.terms), a.template_id, a.agreement_id, load(a.agreement_export),
+              load(a.template_export), EXAMPLE.parents[1])
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        p.exit(2, f'audit refused: {e}\n')
+    print('Exports match local code and rules. Independently verify record authenticity, fresh state and conserved unit identity before funding.')
+
+
+if __name__ == '__main__':
+    main()
+================ END FILE: tools/facility_audit.py ================
+
+================ BEGIN FILE: tools/facility_preflight.py ================
+Git blob: 7d5c060210e1bbd7db8e8d3ad25317bcf9ad0ba1; original byte count: 4340
+
+"""Create and compare a facility rule set before funding; not an on-chain verifier."""
+import argparse
+import base64
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / 'library/liquidity_commitment_facility/agreements/example_agreement_rules.json'
+KEYS = {'provider','borrower','executor','capacity_minor','commitment_bps','borrowing_bps','start_timestamp','duration_seconds','service_period_seconds'}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def hash_shape(value, prefix):
+    require(isinstance(value,str) and re.fullmatch(r'u[A-Za-z0-9_-]{52}',value), 'invalid HoloHash encoding')
+    raw=base64.urlsafe_b64decode(value[1:])
+    require(len(raw)==39 and raw[:3]==prefix, 'incorrect HoloHash type')
+    # This is a structural check, not Holochain checksum or chain verification.
+
+
+def validate_terms(terms):
+    require(isinstance(terms,dict) and set(terms)==KEYS,'exact terms fields required')
+    for field in ('provider','borrower','executor'):
+        hash_shape(terms[field],b'\x84\x20\x24')
+    require(terms['provider']!=terms['borrower'],'distinct provider and borrower required')
+    def bound(key,lo,hi):
+        v=terms[key]
+        require(type(v) is int and lo<=v<=hi, f'invalid {key}')
+    bound('capacity_minor',1,100_000_000)
+    bound('duration_seconds',1,31_536_000)
+    bound('commitment_bps',0,2000)
+    bound('borrowing_bps',terms['commitment_bps'],2000)
+    bound('service_period_seconds',0,terms['duration_seconds'])
+    require(terms['service_period_seconds']==0 or terms['service_period_seconds']>=60,'service period must be zero or >=60 seconds')
+    t=terms['start_timestamp']
+    require(isinstance(t,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})',t),'RFC3339 microsecond timestamp required')
+    datetime.fromisoformat(t)
+    return terms.copy()
+
+
+def build(terms, template_hash, example):
+    terms=validate_terms(terms)
+    hash_shape(template_hash,b'\x84\x29\x24')
+    out=json.loads(json.dumps(example))
+    out['title']='Liquidity Commitment Facility v0.3.0'
+    out['version']='0.3.0'
+    out['code_template_id']=template_hash
+    out['executor_rules']={'AuthorizedExecutor':terms['executor']}
+    out['input_rules']=[
+        {'name':'provider_spender_allocations','instruction':{'ProvidedBy':'provider_spender'}},
+        {'name':'borrower_spender_allocations','instruction':{'ProvidedBy':'borrower_spender'}},
+        {'name':'borrower_withdrawer','instruction':{'ProvidedBy':'borrower_withdrawer'}},
+        {'name':'terms','instruction':{'Fixed':terms}},
+        {'name':'previous_execution','instruction':{'Custom':'GetPreviousExecution'}},
+        {'name':'operation','instruction':{'ExecutorProvided':None}},
+    ]
+    owners={'provider_spender':terms['provider'],'borrower_spender':terms['borrower'],'borrower_withdrawer':terms['borrower']}
+    require([r['ct_role_id'] for r in out['roles']]==list(owners),'unexpected example roles')
+    for role in out['roles']:
+        role['qualification']={'Authorized':[owners[role['ct_role_id']]]}
+    return out
+
+
+def compare(expected, published):
+    from facility_audit import normal_agreement, compare_fields
+    compare_fields(normal_agreement(expected), normal_agreement(published))
+    # Extra metadata (id/author/published_at) is normal in SmartAgreementExt.
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('terms',type=Path)
+    parser.add_argument('template_hash',help='Independently verified on-chain CodeTemplate ActionHash')
+    parser.add_argument('--published',type=Path,help='Freshly retrieved published agreement JSON object')
+    args=parser.parse_args()
+    try:
+        from facility_audit import load
+        expected=build(load(args.terms),args.template_hash,load(EXAMPLE))
+        if args.published:
+            compare(expected,load(args.published))
+            print('Agreement configuration matches; use facility_audit.py for template bytes, and independently verify chain records and unit definitions.')
+        else:
+            print(json.dumps(expected,indent=2))
+    except (ValueError,KeyError,TypeError,OSError) as e:
+        parser.exit(2,f'preflight rejected: {e}\n')
+
+
+if __name__=='__main__': main()
+================ END FILE: tools/facility_preflight.py ================
+
+
+================ AUDIT SECTION 3: 03_python_reference_models_and_tests.txt ================
+
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 3/4
+PYTHON REFERENCE MODELS AND OFFLINE TESTS
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Reference-model testing does not establish actual Rhai execution or conductor validation. Older v0.2 reference tests remain included. Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+================ BEGIN FILE: tests/reference_model.py ================
+Git blob: 52a7ce454e05f03364e2060c9fc81bc06b5fc105; original byte count: 2323
+
+"""Independent economic reference, NOT a Rhai or conductor test."""
+from dataclasses import dataclass
+from fractions import Fraction
+
+YEAR = 365 * 86400
+DEN = YEAR * 10000
+
+@dataclass
+class Facility:
+    cap: int = 10_000_000
+    cr: int = 100
+    br: int = 600
+    term: int = YEAR
+    reserve: int = 10_000_000
+    principal: int = 0
+    fees: int = 0
+    remainder: int = 0
+    elapsed: int = 0
+    status: str = 'active'
+    paid_provider: int = 0
+    fees_paid_total: int = 0
+    last_actual: int = 0
+    last_refund: int = 0
+
+    def step(self, t, op='checkpoint', n=0):
+        import copy
+        x = copy.copy(self)
+        assert x.status != 'closed' and t >= x.last_actual
+        x.last_actual = t
+        t = min(t, x.term)
+        x.last_refund = 0
+        old = x.reserve
+        payout = 0
+        draw = 0
+        if x.status == 'active':
+            q = ((x.cap-x.principal)*x.cr + x.principal*x.br)*(t-x.elapsed) + x.remainder
+            f, x.remainder = divmod(q, DEN)
+            x.fees += f
+            if t == x.term:
+                x.fees += bool(x.remainder)
+                x.remainder = 0
+                payout += x.reserve
+                x.reserve = 0
+                x.status = 'overdue'
+        if op == 'draw':
+            assert x.status == 'active' and 0 < n <= x.reserve
+            x.reserve -= n
+            x.principal += n
+            draw = n
+        elif op == 'repay':
+            assert 0 < n <= 120_000_000
+            applied = min(n, x.fees+x.principal)
+            x.last_refund = n-applied
+            draw = x.last_refund
+            f = min(x.fees, applied)
+            x.fees -= f
+            x.fees_paid_total += f
+            p = applied-f
+            x.principal -= p
+            payout += f
+            if x.status == 'active': x.reserve += p
+            else: payout += p
+        else: assert op == 'checkpoint' and n == 0
+        if x.status == 'overdue' and not (x.principal or x.fees): x.status = 'closed'
+        x.elapsed = t
+        assert old+(n if op=='repay' else 0) == x.reserve+payout+draw
+        assert x.reserve+x.principal == x.cap if x.status == 'active' else x.reserve == 0
+        assert x.fees + x.fees_paid_total <= (x.cap*x.br+9999)//10000
+        x.paid_provider += payout
+        self.__dict__.update(x.__dict__)
+        return payout, draw
+================ END FILE: tests/reference_model.py ================
+
+================ BEGIN FILE: tests/test_combined_lifecycle.py ================
+Git blob: e523cee4d727c7ff27d90a5c6df65730b2783400; original byte count: 4856
+
+"""Cross-check v0.3 fee model against an independent unbounded ledger oracle."""
+import random
+import unittest
+from dataclasses import replace
+from test_v03_precision_servicing import Facility, FULL, US, YEAR
+
+
+class Oracle:
+    def __init__(self, f):
+        self.cap, self.cr, self.br, self.term, self.period = f.cap, f.cr, f.br, f.term, f.period
+        self.t = f.t
+        self.p = self.fees_paid = self.numerator = self.due = 0
+        self.reserve = self.cap
+        self.provider_out = self.borrower_out = self.borrower_in = 0
+        self.mature = False
+
+    def step(self, t, op, n):
+        assert self.t <= t <= self.term
+        assert not self.mature
+        rate = self.cap*self.cr + self.p*(self.br-self.cr)
+        b = t//self.period*self.period if self.period else 0
+        if b > self.t:
+            self.due = (self.numerator + rate*(b-self.t))//FULL
+        self.numerator += rate*(t-self.t)
+        self.t = t
+        gross = self.numerator//FULL
+        if t == self.term:
+            gross = (self.numerator+FULL-1)//FULL
+            self.provider_out += self.reserve
+            self.reserve = 0
+            self.mature = True
+        fees = gross-self.fees_paid
+        if op == 'draw':
+            assert not self.mature and self.fees_paid >= self.due and 0 < n <= self.reserve
+            self.reserve -= n
+            self.p += n
+            self.borrower_out += n
+        elif op == 'repay':
+            self.borrower_in += n
+            fee_paid = min(fees,n)
+            principal = min(n-fee_paid,self.p)
+            self.fees_paid += fee_paid
+            self.provider_out += fee_paid
+            self.p -= principal
+            if self.mature:
+                self.provider_out += principal
+            else:
+                self.reserve += principal
+            self.borrower_out += n-fee_paid-principal
+        else:
+            assert op == 'checkpoint'
+        assert self.cap+self.borrower_in == self.reserve+self.provider_out+self.borrower_out
+        if not self.mature:
+            assert self.reserve+self.p == self.cap
+        return gross-self.fees_paid
+
+
+class CombinedLifecycle(unittest.TestCase):
+    def test_randomised_combined_lifecycle(self):
+        rng = random.Random(6301)
+        for _ in range(200):
+            cap = rng.randint(1,100_000_000)
+            br = rng.randint(0,2000)
+            cr = rng.randint(0,br)
+            period = rng.choice([0,60*US,86400*US,30*86400*US])
+            term = YEAR*US
+            f = Facility(cap=cap,cr=cr,br=br,period=period,term=term,t=rng.randrange(term//10))
+            oracle = Oracle(f)
+            times = sorted(rng.randrange(f.t,term) for _ in range(80)) + [term]
+            for t in times:
+                op = rng.choice(['draw','repay','checkpoint'])
+                n = rng.randint(1,max(1,cap-f.p)) if op == 'draw' else rng.randint(1,120_000_000)
+                if t == term or (op == 'checkpoint' and t == f.t):
+                    op = 'repay'
+                if op == 'draw':
+                    rate = cap*cr + oracle.p*(br-cr)
+                    boundary = t//period*period if period else 0
+                    due = ((oracle.numerator + rate*(boundary-oracle.t))//FULL
+                           if boundary > oracle.t else oracle.due)
+                    eligible = oracle.fees_paid >= due and n <= oracle.reserve
+                    if eligible:
+                        candidate = f.step(t,op,n)
+                    else:
+                        with self.assertRaises(AssertionError): f.step(t,op,n)
+                        op = 'repay'
+                        n = rng.randint(1,120_000_000)
+                        candidate = f.step(t,op,n)
+                else:
+                    candidate = f.step(t,op,n)
+                fees = oracle.step(t,op,n)
+                f = candidate
+                self.assertEqual((f.p,f.paid,f.fees,f.due),(oracle.p,oracle.fees_paid,fees,oracle.due))
+                remainder = 0 if t == term else oracle.numerator % FULL
+                self.assertEqual(f.hi*US+f.lo,remainder)
+                self.assertLessEqual(f.fees+f.paid,(cap*br+9999)//10000)
+            self.assertTrue(oracle.mature)
+            self.assertEqual(oracle.reserve,0)
+
+    def test_rejected_draw_is_atomic_in_reference_model(self):
+        f = Facility()
+        saved = replace(f)
+        with self.assertRaises(AssertionError): f.step(f.period,'draw',1)
+        self.assertEqual(f,saved)
+
+    def test_full_draw_at_maximum_rate_and_maturity(self):
+        f = Facility(cap=100_000_000,cr=2000,br=2000,period=0)
+        oracle = Oracle(f)
+        f = f.step(0,'draw',f.cap)
+        oracle.step(0,'draw',f.cap)
+        f = f.step(f.term,'repay',120_000_000)
+        fees = oracle.step(f.term,'repay',120_000_000)
+        self.assertEqual((f.p,f.fees,fees,oracle.provider_out,oracle.reserve),(0,0,0,120_000_000,0))
+================ END FILE: tests/test_combined_lifecycle.py ================
+
+================ BEGIN FILE: tests/test_exhaustive_state_machine.py ================
+Git blob: 4f95b09804e4d5c25c654321fad351d56d2fdaf2; original byte count: 6612
+
+"""Bounded reachability check of a ledger/state abstraction, not a proof of Rhai.
+
+All actions in the declared finite alphabet are explored through depth five.
+Rejected operations return no successor. Fees use real v0.3 split arithmetic,
+checked independently against an unbounded cumulative numerator.
+"""
+from dataclasses import dataclass, replace
+from collections import Counter
+import unittest
+from test_v03_precision_servicing import split, FULL, DEN, US, YEAR
+
+TERM = YEAR * US
+TIMES = (0, TERM//4, TERM//2, 3*TERM//4, TERM, TERM+US)
+
+@dataclass(frozen=True)
+class State:
+    phase: str = 'unfunded'
+    t: int = 0
+    seq: int = 0
+    p: int = 0
+    reserve: int = 0
+    fees: int = 0
+    paid: int = 0
+    hi: int = 0
+    lo: int = 0
+    due: int = 0
+    gross_num: int = 0  # independent exact numerator, before maturity rounding
+
+@dataclass(frozen=True)
+class Action:
+    op: str
+    t: int
+    n: int = 0
+    consent: str = 'valid'  # abstract genuine, stale, expired, or wrong author
+
+
+def transition(s, a, cap, cr, br, period):
+    if s.phase == 'closed' or a.t < s.t:
+        return None
+    t = min(a.t, TERM)
+    incoming = provider = borrower = 0
+    if s.phase == 'unfunded':
+        if a.op != 'activate' or a.n != cap or a.consent != 'valid' or t == TERM:
+            return None
+        incoming = cap
+        x = replace(s, phase='active', reserve=cap)
+    else:
+        if a.op == 'activate':
+            return None
+        x = s
+        if x.phase == 'active':
+            rate = cap*cr + x.p*(br-cr)
+            cursor = x.t
+            def charge(x, dt):
+                q,h,l = split(rate,dt,x.hi,x.lo)
+                return replace(x,fees=x.fees+q,hi=h,lo=l,
+                               gross_num=x.gross_num+rate*dt)
+            boundary = t//period*period if period else 0
+            if boundary > cursor:
+                x = charge(x,boundary-cursor)
+                x = replace(x,due=x.fees+x.paid)
+                assert x.due == x.gross_num//FULL
+                cursor = boundary
+            x = charge(x,t-cursor)
+            if t == TERM:
+                provider = x.reserve
+                x = replace(x,phase='overdue',reserve=0,
+                            fees=x.fees+int(bool(x.hi or x.lo)),hi=0,lo=0)
+        if a.op == 'draw':
+            if x.phase != 'active' or a.consent != 'valid' or x.paid < x.due or not 0 < a.n <= x.reserve:
+                return None
+            borrower = a.n
+            x = replace(x,p=x.p+a.n,reserve=x.reserve-a.n)
+        elif a.op == 'repay':
+            if a.n <= 0:
+                return None
+            incoming = a.n
+            fee = min(a.n,x.fees)
+            principal = min(a.n-fee,x.p)
+            borrower = a.n-fee-principal
+            provider += fee + (principal if x.phase == 'overdue' else 0)
+            x = replace(x,p=x.p-principal,fees=x.fees-fee,paid=x.paid+fee,
+                        reserve=x.reserve+(principal if x.phase == 'active' else 0))
+        elif a.op == 'checkpoint':
+            if a.n or t <= min(s.t,TERM):
+                return None
+        else:
+            return None
+    if x.phase == 'overdue' and x.p+x.fees == 0:
+        x = replace(x,phase='closed')
+    x = replace(x,t=a.t,seq=s.seq+1)
+    # Safety properties on every accepted edge, including overpayment and maturity.
+    assert s.reserve+incoming == x.reserve+provider+borrower
+    assert min(provider,borrower,x.reserve,x.p,x.fees,x.paid) >= 0
+    assert x.p <= cap and x.reserve <= cap
+    assert x.paid >= s.paid and x.due >= s.due and x.due <= x.paid+x.fees
+    assert x.paid+x.fees <= (cap*br+9999)//10000
+    assert 0 <= x.hi < DEN and 0 <= x.lo < US
+    assert x.seq == s.seq+1 and x.t >= s.t
+    if x.phase == 'active':
+        assert x.reserve+x.p == cap and x.t < TERM
+        assert (x.paid+x.fees)*FULL+x.hi*US+x.lo == x.gross_num
+    else:
+        assert x.reserve == x.hi == x.lo == 0 and x.t >= TERM
+        assert x.paid+x.fees == (x.gross_num+FULL-1)//FULL
+    if x.phase == 'closed':
+        assert x.p == x.fees == 0
+    if a.op == 'draw':
+        assert a.consent == 'valid' and a.t < TERM and borrower == a.n
+    return x
+
+
+def explore(cap,cr,br,period,depth=5):
+    actions = [Action('checkpoint',t,n) for t in TIMES for n in (0,1)]
+    actions += [Action(op,t,n) for t in TIMES for op in ('activate','draw','repay')
+                for n in range(cap+(cap*br+9999)//10000+2)]
+    actions += [Action(op,t,n,c) for t in TIMES for op,n in [('activate',cap),('draw',1)]
+                for c in ('stale','expired','wrong-author')]
+    seen = {State()}
+    layer = seen.copy()
+    counts = Counter()
+    for _ in range(depth):
+        nxt = set()
+        for s in layer:
+            for a in actions:
+                x = transition(s,a,cap,cr,br,period)
+                if x is None:
+                    counts['rejected'] += 1
+                else:
+                    counts['accepted'] += 1
+                    counts['phase:'+x.phase] += 1
+                    if x not in seen:
+                        nxt.add(x)
+        seen.update(nxt)
+        layer = nxt
+    counts['states'] = len(seen)
+    return counts
+
+
+class ExhaustiveStateMachine(unittest.TestCase):
+    def test_bounded_reachability(self):
+        total=Counter()
+        for cap,cr,br,period in [(1,0,0,0),(3,100,600,0),
+                                 (6,1000,2000,TERM//2),(10,2000,2000,TERM//4)]:
+            total.update(explore(cap,cr,br,period))
+        self.assertGreater(total['phase:overdue'],0)
+        self.assertGreater(total['phase:closed'],0)
+        print('finite reachability:',dict(sorted(total.items())))
+
+    def test_bad_consent_and_terminal_closure(self):
+        s=transition(State(),Action('activate',0,10),10,0,0,0)
+        for c in ('stale','expired','wrong-author'):
+            self.assertIsNone(transition(s,Action('draw',0,1,c),10,0,0,0))
+        closed=transition(s,Action('checkpoint',TERM),10,0,0,0)
+        self.assertEqual(closed.phase,'closed')
+        for op in ('activate','draw','repay','checkpoint'):
+            self.assertIsNone(transition(closed,Action(op,TERM+US,1),10,0,0,0))
+
+    def test_overdue_no_new_accrual(self):
+        s=transition(State(),Action('activate',0,10),10,2000,2000,0)
+        s=transition(s,Action('draw',0,10),10,2000,2000,0)
+        s=transition(s,Action('checkpoint',TERM),10,2000,2000,0)
+        self.assertEqual((s.phase,s.fees),('overdue',2))
+        x=transition(s,Action('repay',TERM+US,1),10,2000,2000,0)
+        self.assertEqual((x.p,x.fees,x.gross_num),(10,1,s.gross_num))
+        self.assertIsNone(transition(x,Action('checkpoint',TERM+2*US),10,2000,2000,0))
+================ END FILE: tests/test_exhaustive_state_machine.py ================
+
+================ BEGIN FILE: tests/test_export_audit.py ================
+Git blob: b43a02c07520b7ac31d7c5e46b71744790b510e9; original byte count: 3801
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from test_v03_preflight import key, terms
+from facility_preflight import build, compare
+from facility_audit import audit, expected_template, load, msgpack_string, normal_agreement
+
+
+class ExportAudit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        (self.d / 'agreements').mkdir()
+        self.example = {'roles': [{'ct_role_id': r} for r in ('provider_spender', 'borrower_spender', 'borrower_withdrawer')], 'tags': [], 'permissions': {'Default': None}}
+        (self.d / 'agreements/example_agreement_rules.json').write_text(json.dumps(self.example))
+        (self.d / 'other_options.json').write_text(json.dumps(dict(one_time_run=False, aggregate_execution=True, permissions={'Default': None}, tags=[])))
+        (self.d / 'execution_code.rhai').write_bytes(b'return #{};\n')
+        for name in ('agreement_definition_input', 'runtime_input_signature', 'output_signature'):
+            (self.d / (name + '.json')).write_text('{"type":"object"}')
+        self.t = terms()
+        self.ct_id, self.sa_id = key(41, 4), key(41, 5)
+        self.sa = normal_agreement(build(self.t, self.ct_id, self.example))
+        self.sa.update(id=self.sa_id, fulfilled=False)
+        self.ct = expected_template(self.ct_id, self.d)
+
+    def verify(self):
+        audit(self.t, self.ct_id, self.sa_id, self.sa, self.ct, self.d)
+
+    def test_canonical_engine_export(self):
+        self.verify()
+
+    def test_old_enum_representation(self):
+        self.sa['permissions'] = {'Default': None}
+        self.sa['input_rules'][-1]['instruction'] = {'ExecutorProvided': None}
+        self.ct['execution_engine'] = {'Rhai': None}
+        self.verify()
+
+    def test_mutated_template_code(self):
+        self.ct['execution_code'][-1] ^= 1
+        with self.assertRaisesRegex(ValueError, 'execution_code'): self.verify()
+
+    def test_mutated_template_option(self):
+        self.ct['aggregate_execution'] = False
+        with self.assertRaisesRegex(ValueError, 'aggregate_execution'): self.verify()
+
+    def test_bool_not_integer(self):
+        self.ct['aggregate_execution'] = 1
+        with self.assertRaisesRegex(ValueError, 'aggregate_execution'): self.verify()
+
+    def test_float_not_integer(self):
+        self.sa['input_rules'][3]['instruction']['Fixed']['capacity_minor'] = 10000000.0
+        with self.assertRaisesRegex(ValueError, 'input_rules'): self.verify()
+
+    def test_wrong_agreement_identity(self):
+        self.sa['id'] = key(41, 7)
+        with self.assertRaisesRegex(ValueError, 'id'): self.verify()
+
+    def test_fulfilled_agreement(self):
+        self.sa['fulfilled'] = True
+        with self.assertRaisesRegex(ValueError, 'fulfilled'): self.verify()
+
+    def test_duplicate_json_key(self):
+        p = self.d / 'bad.json'; p.write_text('{"a":1,"a":2}')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'): load(p)
+
+    def test_nonfinite(self):
+        p = self.d / 'bad.json'; p.write_text('{"a":NaN}')
+        with self.assertRaisesRegex(ValueError, 'non-JSON number'): load(p)
+
+    def test_msgpack_string_boundaries(self):
+        for n, prefix in [(0,[0xa0]),(31,[0xbf]),(32,[0xd9,32]),(255,[0xd9,255]),(256,[0xda,1,0]),(65536,[0xdb,0,1,0,0])]:
+            self.assertEqual(msgpack_string('x'*n),prefix+[120]*n)
+        self.assertEqual(msgpack_string('é'),[0xa2,0xc3,0xa9])
+
+    def test_existing_preflight_comparison(self):
+        expected = build(self.t, self.ct_id, self.example)
+        compare(expected, self.sa)
+        self.sa['input_rules'][3]['instruction']['Fixed']['capacity_minor'] = 10000000.0
+        with self.assertRaises(ValueError): compare(expected, self.sa)
+================ END FILE: tests/test_export_audit.py ================
+
+================ BEGIN FILE: tests/test_reference.py ================
+Git blob: daf63025b688ca642c1c50451ca786f923b88b1b; original byte count: 4576
+
+import unittest
+import random
+from fractions import Fraction
+from reference_model import Facility, YEAR, DEN
+
+class FacilityTests(unittest.TestCase):
+    def test_unused(self):
+        f=Facility(); self.assertEqual(f.step(YEAR),(10_000_000,0)); self.assertEqual(f.fees,100_000)
+        f.step(YEAR,'repay',100_000); self.assertEqual(f.status,'closed')
+    def test_full_draw(self):
+        f=Facility(); f.step(0,'draw',f.cap); f.step(YEAR); self.assertEqual(f.fees,600_000)
+    def test_partial(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(YEAR); self.assertEqual(f.fees,300_000)
+    def test_revolve(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(0,'repay',2_000_000); self.assertEqual(f.reserve,8_000_000); f.step(0,'draw',8_000_000); self.assertEqual(f.principal,f.cap)
+    def test_fee_priority(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(YEAR//2); self.assertEqual(f.fees,150_000); f.step(YEAR//2,'repay',1_150_000); self.assertEqual((f.principal,f.reserve,f.fees),(3_000_000,7_000_000,0))
+    def test_maturity_and_late_payment(self):
+        f=Facility(); f.step(0,'draw',4_000_000); self.assertEqual(f.step(YEAR),(6_000_000,0)); self.assertEqual(f.status,'overdue'); f.step(YEAR+86400,'repay',4_300_000); self.assertEqual(f.status,'closed')
+    def test_reject_overdraw(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,0,'draw',f.cap+1); self.assertEqual(f.reserve,f.cap)
+    def test_refund_overpayment(self):
+        f=Facility(); self.assertEqual(f.step(0,'repay',1),(0,1)); self.assertEqual(f.reserve,f.cap)
+    def test_active_overpayment(self):
+        f=Facility(); f.step(0,'draw',100); self.assertEqual(f.step(0,'repay',130),(0,30)); self.assertEqual(f.principal,0); self.assertEqual(f.reserve,f.cap)
+    def test_maturity_refund_and_release(self):
+        f=Facility(); f.step(0,'draw',4_000_000); self.assertEqual(f.step(YEAR,'repay',4_400_000),(10_300_000,100_000)); self.assertEqual(f.status,'closed')
+    def test_overdue_refund(self):
+        f=Facility(); f.step(0,'draw',f.cap); f.step(YEAR); self.assertEqual(f.step(YEAR+1,'repay',10_600_001),(10_600_000,1)); self.assertEqual(f.status,'closed')
+    def test_late_time_regression(self):
+        f=Facility(); f.step(YEAR+10); self.assertRaises(AssertionError,f.step,YEAR+9,'repay',100_000)
+    def test_closed_is_terminal(self):
+        f=Facility(cr=0,br=0); f.step(YEAR); self.assertRaises(AssertionError,f.step,YEAR,'checkpoint')
+    def test_lifetime_fee_cap(self):
+        f=Facility(cap=100_000_000,reserve=100_000_000,cr=2000,br=2000); f.step(YEAR//2); f.step(YEAR//2,'repay',10_000_000); f.step(YEAR); self.assertEqual(f.fees+f.fees_paid_total,20_000_000)
+    def test_max_repayment_bound(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,0,'repay',120_000_001); self.assertEqual(f.reserve,f.cap)
+    def test_rounding_then_refund(self):
+        f=Facility(cap=1,reserve=1,term=1); self.assertEqual(f.step(1,'repay',2),(2,1)); self.assertEqual(f.status,'closed')
+    def test_reject_maturity_draw(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,YEAR,'draw',1); self.assertEqual(f.status,'active')
+    def test_checkpoint_frequency(self):
+        a=Facility(); b=Facility(); a.step(0,'draw',1234567); b.step(0,'draw',1234567)
+        for t in range(1,YEAR,123456): a.step(t)
+        a.step(YEAR); b.step(YEAR); self.assertEqual(a.fees,b.fees)
+    def test_rounding_and_max(self):
+        f=Facility(cap=1,reserve=1,term=1); f.step(1); self.assertEqual(f.fees,1)
+        f=Facility(cap=100_000_000,reserve=100_000_000,cr=2000,br=2000); f.step(YEAR); self.assertEqual(f.fees,20_000_000)
+    def test_randomised_conservation_and_exact_accrual(self):
+        rng=random.Random(27)
+        for _ in range(100):
+            f=Facility(); due=Fraction(0); last=0
+            for t in sorted(rng.randrange(YEAR) for _ in range(40)):
+                due+=Fraction(((f.cap-f.principal)*f.cr+f.principal*f.br)*(t-last),DEN)
+                f.step(t); self.assertEqual(Fraction(f.fees)+Fraction(f.remainder,DEN),due)
+                if f.reserve and rng.randrange(2): f.step(t,'draw',rng.randint(1,f.reserve))
+                elif f.principal:
+                    pay=rng.randint(1,f.principal+f.fees); f.step(t,'repay',pay); due-=min(pay,int(due))
+                last=t
+            due+=Fraction(((f.cap-f.principal)*f.cr+f.principal*f.br)*(YEAR-last),DEN)
+            f.step(YEAR); self.assertEqual(f.fees,-(-due.numerator//due.denominator))
+
+if __name__=='__main__': unittest.main()
+================ END FILE: tests/test_reference.py ================
+
+================ BEGIN FILE: tests/test_v03_precision_servicing.py ================
+Git blob: dc89f90026a48e556655ce12e98e1f38f5f72f0c; original byte count: 4918
+
+"""Independent v0.3 arithmetic and fee-servicing oracle; not a Rhai runtime test."""
+import random
+import unittest
+from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+
+US = 1_000_000
+YEAR = 31_536_000
+DEN = YEAR * 10_000
+FULL = DEN * US
+MAX_I64 = (1 << 63) - 1
+
+
+def elapsed_us(start, now, term):
+    delta = datetime.fromisoformat(now) - datetime.fromisoformat(start)
+    assert delta >= timedelta(0)
+    return min(term * US, (delta.days * 86400 + delta.seconds) * US + delta.microseconds)
+
+
+def split(rate, dt, high_rem, low_rem):
+    assert 0 <= rate <= 200_000_000_000 and 0 <= dt <= YEAR * US
+    low = rate * (dt % US) + low_rem
+    high = rate * (dt // US) + high_rem + low // US
+    assert 0 <= low <= MAX_I64 and 0 <= high <= MAX_I64
+    return high // DEN, high % DEN, low % US
+
+
+@dataclass(frozen=True)
+class Facility:
+    cap: int = 10_000_000
+    cr: int = 100
+    br: int = 600
+    period: int = 30 * 86400 * US
+    term: int = YEAR * US
+    t: int = 0
+    p: int = 0
+    fees: int = 0
+    paid: int = 0
+    hi: int = 0
+    lo: int = 0
+    boundary: int = 0
+    due: int = 0
+
+    def step(self, t, op='checkpoint', n=0):
+        assert self.t <= t <= self.term
+        x = self
+        rate = (x.cap-x.p)*x.cr+x.p*x.br
+        def accrue(x, to):
+            q,h,l = split(rate,to-x.t,x.hi,x.lo)
+            return replace(x,t=to,fees=x.fees+q,hi=h,lo=l)
+        if x.period:
+            b=t//x.period*x.period
+            if b>x.t:
+                x=accrue(x,b)
+                x=replace(x,boundary=b,due=x.fees+x.paid)
+        x=accrue(x,t)
+        if t==x.term and (x.hi or x.lo):
+            x=replace(x,fees=x.fees+1,hi=0,lo=0)
+        if op=='draw':
+            assert t<x.term and x.paid>=x.due and 0<n<=x.cap-x.p
+            x=replace(x,p=x.p+n)
+        elif op=='repay':
+            assert n>0
+            f=min(n,x.fees)
+            x=replace(x,fees=x.fees-f,paid=x.paid+f,p=x.p-min(n-f,x.p))
+        else:
+            assert op=='checkpoint' and t>self.t
+        assert x.due<=x.fees+x.paid<=(x.cap*x.br+9999)//10000
+        return x
+
+
+class Precision(unittest.TestCase):
+    def test_canonical_offsets_and_fraction_rollover(self):
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00.900000Z','2027-01-01T01:00:01.100000+01:00',1),200000)
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00Z','2027-01-01T00:00:00.000001Z',1),1)
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00Z','2027-01-01T00:00:01.000001Z',1),US)
+    def test_max_bound(self):
+        self.assertEqual(split(200_000_000_000,YEAR*US,DEN-1,US-1),(20_000_000,DEN-1,US-1))
+    def test_split_matches_big_integer_oracle(self):
+        rng=random.Random(404)
+        for _ in range(20000):
+            rate=rng.randrange(200_000_000_001); dt=rng.randrange(YEAR*US+1)
+            h=rng.randrange(DEN); l=rng.randrange(US)
+            q,rem=divmod(rate*dt+h*US+l,FULL)
+            self.assertEqual(split(rate,dt,h,l),(q,rem//US,rem%US))
+    def test_subsecond_cycle_is_charged(self):
+        f=Facility(period=0).step(100,'draw',10_000_000).step(900000,'repay',10_000_000)
+        actual=(f.fees+f.paid)*FULL+f.hi*US+f.lo
+        self.assertEqual(actual,10_000_000*100*100+10_000_000*600*899900)
+    def test_partition_independence(self):
+        f=Facility(period=0); g=f.step(YEAR*US)
+        for t in [1,US-1,US+1,123456789,YEAR*US]: f=f.step(t)
+        self.assertEqual((f.fees,f.hi,f.lo),(g.fees,g.hi,g.lo))
+
+
+class Servicing(unittest.TestCase):
+    def test_arrears_suspend_and_repayment_cures(self):
+        f=Facility(); t=f.period
+        with self.assertRaises(AssertionError): f.step(t,'draw',1)
+        f=f.step(t); self.assertGreater(f.due,0)
+        f=f.step(t,'repay',f.due-1)
+        with self.assertRaises(AssertionError): f.step(t,'draw',1)
+        f=f.step(t,'repay',1).step(t,'draw',1); self.assertEqual(f.p,1)
+    def test_many_missed_periods_same_as_checkpoints(self):
+        f=Facility(); t=5*f.period+123456
+        a=f.step(t); b=f
+        for k in range(1,6): b=b.step(k*f.period)
+        b=b.step(t); self.assertEqual(a,b)
+    def test_prepayment_counts_toward_due(self):
+        f=Facility(); t=f.period
+        f=f.step(t-1); f=f.step(t-1,'repay',f.fees)
+        f=f.step(t); self.assertLessEqual(f.due-f.paid,1)
+    def test_disabled_servicing(self):
+        f=Facility(period=0).step(30*86400*US,'draw',1)
+        self.assertEqual(f.due,0); self.assertGreater(f.fees,0)
+    def test_late_activation_no_retroactive_charges(self):
+        f=Facility(t=40*86400*US); f=f.step(60*86400*US)
+        self.assertEqual(f.due,10_000_000*100*20//(365*10000))
+    def test_noop_checkpoint_refused(self):
+        with self.assertRaises(AssertionError): Facility().step(0)
+    def test_maturity_rounds_once(self):
+        f=Facility(cap=1,term=1,period=0).step(1)
+        self.assertEqual((f.fees,f.hi,f.lo),(1,0,0))
+
+
+if __name__ == '__main__': unittest.main()
+================ END FILE: tests/test_v03_precision_servicing.py ================
+
+================ BEGIN FILE: tests/test_v03_preflight.py ================
+Git blob: 6c5da3ba9b2d7654d0889717b031291a97463e2c; original byte count: 2057
+
+import base64
+import copy
+import sys
+from pathlib import Path
+import unittest
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from facility_preflight import build, compare, validate_terms
+
+
+def key(kind,seed):
+    return 'u'+base64.urlsafe_b64encode(bytes([132,kind,36])+bytes([seed])*36).decode()
+
+
+def terms():
+    return dict(provider=key(32,1),borrower=key(32,2),executor=key(32,3),capacity_minor=10000000,
+                commitment_bps=100,borrowing_bps=600,start_timestamp='2027-01-01T00:00:00Z',
+                duration_seconds=31536000,service_period_seconds=2592000)
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        example={'roles':[{'ct_role_id':r} for r in ['provider_spender','borrower_spender','borrower_withdrawer']], 'tags':[], 'permissions':{'Default':None}}
+        self.expected=build(terms(),key(41,4),example)
+    def test_correct(self):
+        compare(self.expected,dict(self.expected,id=key(41,5)))
+    def test_wrong_rule(self):
+        x=copy.deepcopy(self.expected); x['input_rules'][4]['instruction']={'ExecutorProvided':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_wrong_executor(self):
+        x=copy.deepcopy(self.expected); x['executor_rules']={'Any':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_wrong_template(self):
+        x=copy.deepcopy(self.expected); x['code_template_id']=key(41,6)
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_any_role(self):
+        x=copy.deepcopy(self.expected); x['roles'][0]['qualification']={'Any':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_bad_terms(self):
+        for change in [dict(capacity_minor=True),dict(borrowing_bps=99),dict(service_period_seconds=1),dict(service_period_seconds=31536001),dict(provider=key(41,1)),dict(start_timestamp='2027-02-30T00:00:00Z')]:
+            with self.subTest(change=change),self.assertRaises(ValueError): validate_terms(dict(terms(),**change))
+================ END FILE: tests/test_v03_preflight.py ================
+
+
+================ AUDIT SECTION 4: 04_specification_security_and_audit_brief.txt ================
+
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 4/4
+SPECIFICATION, SECURITY REVIEW AND AUDIT BRIEF
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+AUDIT BRIEF FOR GEMINI
+======================
+Review this original Unyt liquidity commitment facility, version 0.3.0, as an engineering candidate rather than as a deployed or runtime-verified contract.
+Exact source snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Target engine: unytco/unyt-app v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913.
+Upstream reference: https://github.com/unytco/unyt-app/tree/5df508cf45b305ff94bf37577b9fc22d78cdf913
+Original repository: https://github.com/ConorTttttt/Smart_agreements/tree/7888923578c40adb38a9c5c79e835931514bac0a
+
+Audit all four files together. Prioritise exploitable flaws, broken engine integration, incorrect assumptions and test gaps over stylistic improvements. Treat documentation as claims, not proof. The archived Python tests are reference-model tests, not actual Rhai or Holochain tests. Native Rust and conductor fixtures were authored but have not yet been compiled or executed. Older v0.2 reference tests and security notes are included for history; current implementation is v0.3.0.
+
+Check:
+1. Exact Unyt/RAVE API, runtime input shape, role rules, serialisation, schema subset, host functions and Rhai integer/string semantics. Inspect the pinned upstream source if available; label unverified compatibility claims.
+2. Conservation of locked funds, allocation source identity, source-only holds, repayments, refunds, receipt settlement, and state transition boundaries.
+3. Authorisation, stale commands, replay, duplicated input, predecessor substitution, time manipulation, conflicting successors, migration, executor censorship and recovery.
+4. Microsecond arithmetic, rounding, integer overflow, servicing arrears, maximum valid inputs, activation and maturity, closure, and default risks.
+5. Whether the supplied tests would actually compile and verify their claims; identify false positives, missing cases and operational risks.
+6. Whether the offline export audit and installation tools validate what they claim, and whether the reference models faithfully represent the actual Rhai.
+
+Return findings ordered Critical / High / Medium / Low, with original file path, line or function, evidence, reproducible failure scenario, proposed minimal patch, and regression test. Distinguish confirmed defects from hypotheses requiring native or conductor execution. Suggest a release-blocking acceptance checklist. Do not recommend production deployment merely because the reference tests pass.
+
+The root README also refers to a different payment-stream agreement inherited from the repository; it is supplied for completeness, not as the facility specification.
+
+FULL SNAPSHOT MANIFEST (26 files)
+354d43d74535ca904b339aace2e946cb64d7a4b9  2149 bytes  README.md
+53a7232dbbbddb054b14668cc6b23121f35ac8b9  3945 bytes  integration/ENGINE_RECOVERY.md
+44c3679e8203ebc50b944eca8e4e67d6626ae878  2205 bytes  integration/OFFLINE_VALIDATION.md
+7d4d58d635820522ed089f184f9c1ea65c54beea  2641 bytes  integration/README.md
+5faa2f9dcc296134f2ef91113ef81253d7423c80  5379 bytes  integration/STATE_MACHINE_SPEC.md
+de240496cc7bfbb3ecc105025fdafeb64a173347  2387 bytes  integration/install.py
+037637e9f75ae6875769928cedf0419dfe7773f8  16901 bytes  integration/rave_engine/liquidity_commitment_facility.rs
+db68ac1bb48e064abb97aed553685be45761e854  8923 bytes  integration/sweettest/liquidity_commitment_facility.rs
+eddd994d7c43fd23183111144b6e0774c49f097d  1369 bytes  library/liquidity_commitment_facility/ENGINEERING_V03.md
+23167801aafbf331e2b1076d3bffd8d5c6c145f2  11155 bytes  library/liquidity_commitment_facility/README.md
+92e2717708165e2ec71c2e9526bc891b5bf143a7  3865 bytes  library/liquidity_commitment_facility/SECURITY_REVIEW.md
+24a3e416480c5f4cad6b0705ac4a4f68b899e9f7  733 bytes  library/liquidity_commitment_facility/agreement_definition_input.json
+a728b6220815cab923e9251f33fc18dcc41f271c  2135 bytes  library/liquidity_commitment_facility/agreements/example_agreement_rules.json
+8cab61d55e4a7ae23c590eb74a2d8dff0dc571bc  15023 bytes  library/liquidity_commitment_facility/execution_code.rhai
+5ff635b3800a1ed834ed41b76f1c54802c56e746  198 bytes  library/liquidity_commitment_facility/other_options.json
+97f4daa7b9f76f25c3a906301825c9295c0946c9  8315 bytes  library/liquidity_commitment_facility/output_signature.json
+f29c9f46661b055c36c0b3e6511bc0f457ea7c9e  7453 bytes  library/liquidity_commitment_facility/runtime_input_signature.json
+52a7ce454e05f03364e2060c9fc81bc06b5fc105  2323 bytes  tests/reference_model.py
+e523cee4d727c7ff27d90a5c6df65730b2783400  4856 bytes  tests/test_combined_lifecycle.py
+4f95b09804e4d5c25c654321fad351d56d2fdaf2  6612 bytes  tests/test_exhaustive_state_machine.py
+b43a02c07520b7ac31d7c5e46b71744790b510e9  3801 bytes  tests/test_export_audit.py
+daf63025b688ca642c1c50451ca786f923b88b1b  4576 bytes  tests/test_reference.py
+dc89f90026a48e556655ce12e98e1f38f5f72f0c  4918 bytes  tests/test_v03_precision_servicing.py
+6c5da3ba9b2d7654d0889717b031291a97463e2c  2057 bytes  tests/test_v03_preflight.py
+ee0c85a6e1f3ab78f3d58818ef5522b2957237ab  3911 bytes  tools/facility_audit.py
+7d5c060210e1bbd7db8e8d3ad25317bcf9ad0ba1  4340 bytes  tools/facility_preflight.py
+
+================ BEGIN FILE: README.md ================
+Git blob: 354d43d74535ca904b339aace2e946cb64d7a4b9; original byte count: 2149
+
+# Unyt Payment Agreements v0.2 — consolidated template
+
+Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `rave_engine` 0.16.0. This revision incorporates the supplied review and replaces the two almost identical v0.1 scripts with one `continuous_payment_stream` library template and two documentation-only agreement configurations. Per-second streams and fixed-interval subscriptions share the same accounting. No upstream changes have been made.
+
+## Files and installation in a development checkout
+
+- Copy `library/continuous_payment_stream/` into `unyt-app/smart_agreement_library/library/` (or your fork of the standalone library).
+- Copy `sweettest/tests/lib_raves/continuous_payment_stream.rs` into the matching path under the app checkout. Add `mod continuous_payment_stream;` to the existing `sweettest/tests/lib_raves/mod.rs` (do not replace that file). The test explicitly creates agreements with real test keys, so the example files remain documentation-only.
+- Use the toolchain and dependencies prescribed by the v1.0.3 checkout. Inspect the Makefile for current targets. The supplied review recommends `nix develop -c make unit-test` for unit tests. The release Makefile also provides `nix develop -c make rust-unit` for the isolated Rust unit suite and `nix develop -c make test-full-debug TEST=continuous_payment_stream_lifecycle_full_arc` to build and run the full-arc integration test. Do not run the examples on a funded network before the test passes.
+- `python3 tests/test_accounting_model.py` runs the independent arithmetic model; see `VALIDATION.md` for its scope.
+
+The code is based on the supplied consolidated review, not a new audit of all Unyt validation paths. Read the template README for fixed-term semantics, precision requirements, and authorised executor/liveness assumptions.
+
+## Liquidity commitment facility v0.3.0
+
+See [the facility README](library/liquidity_commitment_facility/README.md), [integration and validation](integration/README.md), and [recovery design](integration/ENGINE_RECOVERY.md). This branch adds an integration candidate, not a tested production deployment.
+================ END FILE: README.md ================
+
+================ BEGIN FILE: integration/ENGINE_RECOVERY.md ================
+Git blob: 53a7232dbbbddb054b14668cc6b23121f35ac8b9; original byte count: 3945
+
+# Engine-level recovery and operational security (design, not implemented)
+
+Unyt v1.0.3 binds a RAVE's predecessor, execution time, consumed parked links and locks to the authorised executor. The facility must not bypass those rules. A second executor, altered agreement hash, or fresh carryover does not prove entitlement to the old reserve.
+
+## 1. Operational safeguards that work with today's engine
+- Choose a reliable, independently agreed executor; monitor its health and preserve its secure conductor/key recovery process. Never run concurrent copies of the same source-chain identity.
+- Queue and retry idempotently by agreement ID, prior action/sequence, operation and input link IDs. Re-read the committed head before retrying; after an ambiguous timeout, check for the exact committed action and receipts before sending again.
+- Prioritise valid borrower draw requests over optional checkpoints. Display pending, committed and collected separately. Reject stale or expired commands and use only the intended links on retries.
+- Schedule maturity and servicing checkpoints in an external process. They do not happen automatically. Track physical reserve, current drawable balance, fee servicing arrears and remaining term. Alert on a missed execution deadline; never silently substitute a different executor.
+- Ensure the base unit is conserved and the unit definition is unchanged. Verify actual published CodeTemplate and agreement records before funding, not merely JSON passed to an interface.
+
+## 2. Safe recovery / executor succession RFC
+The following requires upstream consensus/integrity support, not merely a new Rhai script.
+- An engine-validated recovery transition would need to identify the original agreement and exact final accepted RAVE head; bind locked balance, carryover, consumed input set and unit definition; authorize the successor under a precommitted recovery policy (for example mutual party consent, or a carefully governed independent quorum).
+- Establish a unique authoritative successor and prevent the former executor from extending the old head after recovery. A grace period alone cannot provide that property on a partitioned network. Do not implement a transfer unless non-forking and old-lock invalidation are enforced by validation.
+- Recovery must atomically preserve funds and debt state, preserve receipt rights, and reject replay, competing transitions, a substituted unit, backward time, duplicated parked sources and unapproved economic changes. Recovery does not itself repay debt.
+- A timeout-only unilateral provider reclaim is unsafe during a live loan and must not be added without an engine-enforced finality/revocation mechanism. An executor key backup addresses hardware loss, not malicious refusal.
+
+Acceptance: multi-agent partition/rejoin, old executor offline/online, competing recovery, partial payout and missing receipt, active draw and overdue states, repeated recovery, failed transition rollback, no net issuance or loss of locked funds. Until then this facility is not an unconditional liquidity guarantee.
+
+## 3. Time and credit risk
+Microseconds are exact for the recorded timestamp; they do not establish trusted real time. An independent time-evidence/consensus design needs bounded skew, validation of evidence freshness and a fail-closed policy for ambiguity. Validate existing action-time bounds and clock skew in WASM; do not use executor-provided timestamps.
+
+Fee servicing suspends new draws but does not secure outstanding debt. A collateralised or guaranteed facility requires separately validated escrow ownership, lien priority, independent valuation if multi-asset, liquidation/recovery and atomic settlement. A same-unit fully collateralised facility can defeat the borrower's liquidity objective. Do not pretend that carrying a number called collateral creates an enforceable lien. No collateral, write-off, late penalty or acceleration is added to v0.3.
+================ END FILE: integration/ENGINE_RECOVERY.md ================
+
+================ BEGIN FILE: integration/OFFLINE_VALIDATION.md ================
+Git blob: 44c3679e8203ebc50b944eca8e4e67d6626ae878; original byte count: 2205
+
+# v0.3.0 pre-Holonix verification update
+
+The Rhai script, signatures and agreement semantics remain unchanged. This branch adds off-chain verification only; it is not an engine-compatible release certification.
+
+## Run without Holonix
+
+```bash
+python3 -m unittest discover -s tests -p 'test_v03_*.py' -v
+python3 -m unittest discover -s tests -p 'test_export_audit.py' -v
+python3 -m unittest discover -s tests -p 'test_combined_lifecycle.py' -v
+```
+
+33 tests passed in the local Python environment, including 20,000 split arithmetic comparisons and 200 randomised 81-step lifecycles (16,200 transitions) checked against an independent arbitrary-precision ledger oracle. The 20 older v0.2 model tests remain in the repository, but were not rerun in this pass. Reference models cannot prove actual Rhai or ledger behaviour.
+
+## Verify published code and rules before funding
+
+Use fresh authenticated JSON exports of SmartAgreementExt and CodeTemplateExt, and their independently verified action IDs. The export audit checks the IDs, strict input rules/roles, exact MessagePack-encoded execution code, version, engine, options and schemas, rejecting duplicate JSON keys and nonfinite constants. It handles the serde unit-variant string representation and the library's tagged-null example representation for Default, ExecutorProvided and Rhai. HoloHash format checks are structural only.
+
+```bash
+python3 tools/facility_audit.py terms.json "$TEMPLATE_ID" "$AGREEMENT_ID" agreement.json template.json
+```
+
+A passing audit compares supplied exports to the reviewed local files. It cannot prove their authenticity, current state, absence of prior runs, actual unit precision/conservation, or identity on a live network. The fulfilled flag is not evidence of a fresh revolving agreement. Independently authenticate the exports and inspect actual state and unit definitions before funding.
+
+## Still required
+
+Native RAVE and full-arc conductor tests; adversarial replays, timestamp bounds, parking and reclaim behaviour, and source-chain recovery. Do not deploy with real funds. See ENGINE_RECOVERY.md and README.md. No changes to upstream Unyt, no executor succession or new financial semantics in this branch.
+================ END FILE: integration/OFFLINE_VALIDATION.md ================
+
+================ BEGIN FILE: integration/README.md ================
+Git blob: 7d4d58d635820522ed089f184f9c1ea65c54beea; original byte count: 2641
+
+# Native RAVE and conductor validation — v0.3.0
+
+Target: Unyt v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913.
+
+**These Rust fixtures have been authored against the pinned source but are not yet compiled or executed. Do not use a funded production network before passing native and WASM conductor tests.**
+
+Use a fresh checkout or back up any previous facility files. Initialise the upstream submodules before copying. From this repository's root:
+
+```bash
+python3 -m unittest discover -s tests -v
+APP=/absolute/path/to/unyt-app
+git -C "$APP" rev-parse HEAD
+# Confirm output is 5df508cf45b305ff94bf37577b9fc22d78cdf913.
+# The following installer refuses to replace conflicting files.
+python3 integration/install.py "$APP"
+cd "$APP"
+nix develop -c cargo test -p rave_engine liquidity_commitment_facility -- --nocapture
+nix develop -c make test-full-debug TEST=liquidity_commitment_facility_lifecycle_full_arc
+```
+
+Inside an already-entered Holonix shell, omit `nix develop -c`. The full-arc fixture waits until a 180-second real contractual maturity and uses zero facility rates and explicitly zero network fees. The native fixture exercises nonzero rates and injected timestamps, including fractional timestamps, arrears cure, and maturity followed by overdue settlement. The full-arc fixture uses real parked balance spends, consumed commands, actual receipts and ledger balances; it is not a replacement for a security adversarial test suite.
+
+Python reference tests: 18 new v0.3 tests passed locally (including 20,000 seeded split-arithmetic comparisons); the prior 20 v0.2 reference tests are retained. New Python file blobs match the tested bytes. The reference tests do not run Rhai, validate zome integrity or prove host timestamp accuracy.
+
+Outstanding acceptance gates:
+- Native fixture compilation and script execution, including actual Rhai integer width.
+- Real full-arc fixture: source-only initial hold/replenishment, mixed locked/parked payouts, two different recipients, receipt settlement, closed rejection.
+- Separate adversarial conductor tests: wrong role/agent, replay and competing successor, parked link lifecycle and stale requests, unauthorised input substitution, actual host clock tolerance, global/lane unit identity changes, network fees, zero-arc where appropriate, and reclaim/recovery. Verify error reasons, not just that a call failed.
+- Independent review of the recovery design before changing engine semantics. Do not permit migration of prior funded states.
+
+If a test fails, capture the first compiler or runtime error and the pinned commit; do not simply relax assertions to get a green run.
+================ END FILE: integration/README.md ================
+
+================ BEGIN FILE: integration/STATE_MACHINE_SPEC.md ================
+Git blob: 5faa2f9dcc296134f2ef91113ef81253d7423c80; original byte count: 5379
+
+# Facility transition contract and bounded verification
+
+Target: v0.3.0 unchanged. This is a mathematical specification and a finite Python model, not a proof of implementation equivalence or of network consensus.
+
+## State and operations
+
+C = capacity; P = unpaid principal; R = locked reserve; F = unpaid whole minor-unit fees; A = cumulative fees paid; Q = exact fractional numerator; D = cumulative whole fees due at latest servicing boundary; T = maturity; t = recorded execution time.
+
+Phases: unfunded -> active -> overdue -> closed (active may become closed at maturity in the same transition). No other phase transition allowed. No automatic action at time boundaries: a committed execution advances state.
+
+| Operation | Guard | Effect |
+| --- | --- | --- |
+| activate | unfunded, exact funding C, before T, authenticated current consent | R=C; no retroactive accrual |
+| draw(n) | active, before T, 0<n<=R, A>=D, authenticated unexpired sequence-bound consent | P+=n; R-=n; pay borrower n |
+| repay(n) | active or overdue, positive authenticated balance spend | pay min(n,F) fees; apply remaining to principal; refund excess; principal replenishes active reserve or pays provider after maturity |
+| checkpoint | active, advances capped time, no fresh funds/commands | accrue; if at T release reserve, stop accrual, close only if P=F=0 |
+| any after closure | false | reject |
+
+All accepted nonactivation operations first accrue using opening principal. At maturity the combined fractional fee is rounded up once, reserve released, and no further accrual. A rejected operation produces no successor; actual atomicity is an engine responsibility. The sequence advances on accepted operations. Stale or unauthorised consent is abstracted as invalid, not cryptographically verified in the model.
+
+## Safety invariants
+
+1. Local conservation: R_old + funding + payment = R_new + provider payout + borrower payout. By induction, cumulative conservation holds from zero opening reserve, assuming every committed transition consumes its predecessor and inputs once.
+2. Active backing: R+P=C, 0<=P,R<=C. After maturity R=0; closure additionally requires P=F=0.
+3. Fee identity before maturity: (A+F)*K + Q = cumulative exact weighted-rate integral; K=365*86400*10000*1000000. At maturity A+F=ceil(integral/K), Q=0.
+4. Lifetime bound: A+F<=ceil(C*borrowing_bps/10000), because drawn and undrawn rates never exceed borrowing rate and the charged interval is at most one year. A cannot decrease. Q lies in [0,K).
+5. Due snapshot D is nondecreasing and D<=A+F. Draw eligibility requires A>=D after accruing to the current time; repayment remains possible in arrears.
+6. Time and sequence never regress; no draw at or after T; no accrual after maturity; terminal state cannot reopen.
+7. On a successful repayment the applied fee, principal and refund add exactly to the incoming payment. All payouts nonnegative.
+
+These are safety properties, not liveness: the executor may refuse to author a valid transaction, and a borrower may not repay. No guarantee that all active states reach closure.
+
+## Finite exploration
+
+Run: `python3 -m unittest discover -s tests -p 'test_exhaustive_state_machine.py' -v`.
+
+The action alphabet has six time points (start, quarter, half, three-quarter, maturity and one second after maturity), amounts 0 through capacity plus maximum fee plus one, and valid/stale/expired/wrong-author consent for selected commands. Four configurations use capacities 1,3,6,10 minor units and rates up to 2000 bps, with no servicing or quarterly/half-year servicing. Breadth-first search deduplicates complete states within each configuration and explores up to five transitions. The exact numerator is tracked independently of split arithmetic. The finite abstraction includes overdue repayments but does not model arbitrary concurrency, signatures, ledger receipts, actual parked links or all real amounts/timestamps.
+
+Observed: 6,596 configuration-specific states; 939,774 examined edges (96,502 accepted and 843,272 rejected). 3 new tests pass; 36 current v0.3 offline tests pass including the prior 33. Older v0.2 tests are retained but not rerun here. Exact tested model blob: 4f95b09804e4d5c25c654321fad351d56d2fdaf2.
+
+## Runtime obligations
+
+Native fixtures add five tests for named refusal reasons, malformed spend data, incompatible state, a 32-link maximum valid batch under default engine budget, and maximum capacity/rate/full repayment. They have not been compiled or executed. They deliberately inject malformed script input, and do not replace integrity validation tests. The pinned app uses Rhai 1.24.0; Rhai defaults to i64 unless only_i32 is enabled, and the reviewed workspace and rave_engine Cargo declarations do not explicitly enable only_i32. Cargo feature unification and WASM runtime remain to be confirmed. Upstream RAVE config limits operations to 100000 and host calls to 1024. These numbers do not prove the maximum batch fits; the native test must establish it.
+
+Remaining conductor acceptance: consumed-link replay, conflicting/forked successors, source-data binding, wrong executor, unit definition continuity, receipts, cancellation/reclaim, timestamp bounds, network fees and migration. A stale-command guard in Rhai is not a replay proof on a forked source chain. No changes to engine or financial semantics are made in this branch.
+================ END FILE: integration/STATE_MACHINE_SPEC.md ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/ENGINEERING_V03.md ================
+Git blob: eddd994d7c43fd23183111144b6e0774c49f097d; original byte count: 1369
+
+# Engineering changes v0.3.0
+Pinned source target: Unyt v1.0.3 (5df508cf45b305ff94bf37577b9fc22d78cdf913). Not runtime-certified.
+
+- Microsecond accrual removes origin-tick draw/repay arbitrage. Host canonicalization is verified by upstream parsers.rs tests (UTC Z, .500, .000001); no new host function is assumed.
+- Weighted rate <= 200,000,000,000. Whole-second product <= 6,307,200,000,000,000,000. Fractional product + low limb < 200,000,000,000,000,000. High intermediate remains below i64 max; persisted limbs <=315359999999 and 999999. Elapsed microseconds <=31536000000000. Each persisted integer is JS-safe.
+- Service snapshots at fixed period boundaries. Fee arrears suspend new draws only, do not seize funds or create penalties. Zero disables; no grace period or acceleration. Example 30 days. At maturity all fees/principal remain due and final fraction rounds once. No new debt asset.
+- Checkpoints must advance contractual time. This prevents no-op checkpoints but cannot prevent the single executor intentionally invalidating a pending request or censoring execution.
+- v3 state is incompatible with v2. New agreements only.
+- Single executor, actual action-time accuracy, independently enforced unit identity/conservation, collateral/recovery, and migration remain engine/configuration or separate agreement concerns. No claim of production readiness.
+================ END FILE: library/liquidity_commitment_facility/ENGINEERING_V03.md ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/README.md ================
+Git blob: 23167801aafbf331e2b1076d3bffd8d5c6c145f2; original byte count: 11155
+
+# Liquidity Commitment Facility v0.3.0 — integration candidate
+
+A single-provider, single-borrower, fully funded revolving facility in Unyt base unit `0`. Reserved capacity is held in `locked`, not newly minted credit; `carryover` tracks principal and unpaid charges. The provider supplies existing balance, not a ParkedSpendCredit instruction. Borrower repayments also use balance spends. This does not guarantee external redemption of a Unyt unit.
+
+## Configure
+
+Start with `agreements/example_agreement_rules.json` (documentation-only; deliberately not auto-loaded). From the repository root, use `python3 tools/facility_preflight.py terms.json <verified_code_template_hash>` to generate the exact rule set, and repeat with `--published published_agreement.json` before funding. This compares exported JSON only; independently verify the chain record, unit definition and CodeTemplate bytes/hash. Replace every placeholder with the correct agent public key, and bind the fixed terms, exact singleton role qualifications and sole `AuthorizedExecutor` consistently. The parties should verify the published agreement hash and all terms before parking anything. A neutral executor is preferable: it can delay/refuse execution, so availability depends on its liveness. No arbitrary executor-provided receiver is allowed.
+
+| Fixed term | Meaning | Example |
+|---|---|---|
+| provider, borrower, executor | agent public keys | replace placeholders |
+| capacity_minor | hundredths of base unit 0; 1–100,000,000 | 10,000,000 |
+| commitment_bps | annual unused-capacity rate | 100 |
+| borrowing_bps | annual drawn-capacity rate (>= commitment; <=2000) | 600 |
+| start_timestamp | RFC3339 start of availability | 2027-01-01T00:00:00Z |
+| duration_seconds | 1–31,536,000 seconds (ACT/365 fixed) | 31,536,000 |
+| service_period_seconds | 0 disables; otherwise 60..duration_seconds, fixed from start | 2,592,000 (30 days) |
+
+The implementation uses integer cents, assumes 64-bit Rhai integers, supports only a single base unit, maximum one year and rates up to 20%. It rejects sub-cent spends; trailing zeros are allowed. The amounts in unit maps are decimal strings; `*_minor` quantities are integer hundredths. Microsecond precision is defined relative to the fixed start, using canonical RFC3339 from the host. An activation after the start accrues only from its actual activation instant; the expiry remains fixed, so late activation shortens the facility. No automatic renewal. Keep the base unit conserved and verify the selected global/lane definitions and precision before deployment. A nominal commitment is not a liquidity guarantee when the executor is offline.
+
+## Roles and operations
+
+| operation | provider_spender_allocations | borrower_spender_allocations | borrower_withdrawer |
+|---|---|---|---|
+| activate | exactly the full capacity | none | activation command (below) |
+| draw | none | none | draw command (below) |
+| repay | none | actual positive repayment | none |
+| checkpoint | none | none | none |
+
+Spends are engine-derived aggregate `{data: {amount, source}, link_hash}` inputs. The consumed command is provided by the borrower-only ParkedData role. Use `ParkedData((tag, true))` with `amount: None` and `payload: {"borrower_withdrawer": command}`. The named payload is required by `ParkedLink::get_input_for_key`; a flat command payload is incorrect. Each command contains `operation`, `expected_seq`, `amount_minor`, `valid_until` (exclusive RFC3339 execution deadline) and `terms` (an exact copy of the fixed terms). For activation use seq=0 and amount=0; for a draw use the current sequence and positive minor amount. Both operations independently check the parked link author. Spends use the authoritative `<role>_allocations` names; each source must equal its link hash. Supply only the intended parked links to the run. Unrelated/stale links are rejected, not silently consumed. The command sequence must match the predecessor. Checkpoints increment sequence, so a new draw command is needed if another execution intervenes. A checkpoint must advance capped contractual time; after maturity use repayment, not repeated checkpoints. The scheduler should avoid pre-empting valid borrower commands with unnecessary checkpoints.
+
+The predecessor is obtained with `Custom: GetPreviousExecution`; never replace it with ExecutorProvided. Operations are executor-provided but draw/activation require consumed borrower consent. Source owners are independently checked for both spends and commands. The role qualification and engine binding checks also enforce identity and agreement/executor binding. Only one lifecycle execution may extend a predecessor. Validate these protections in the real conductor before using money.
+
+## Economics
+
+For interval dt in microseconds, unused U = capacity - principal P. Conceptual exact numerator = `(U * commitment_bps + P * borrowing_bps) * dt + old_remainder`. Divide by `365*86400*10000*1000000`; add quotient to fees and retain remainder. The implementation splits dt into whole seconds and microseconds and stores remainder in two JSON-safe limbs (`remainder*1000000 + remainder_us`). No full-year microsecond product is evaluated in i64. Accrue before changing principal. Fees are simple, not compounded; there are no late fees. At maturity, round the final combined fractional cent up once. Maximum annual provider fee/interest is 20% of capacity, not both rates stacked on the same capital. A facility fully drawn for a year at 6% pays 6%; an unused facility at 1% pays 1%.
+
+Repayment applies to whole accrued fee cents first, then principal. Before maturity principal repayment replenishes the reserve; afterward it goes to the provider. Any amount above accrued whole-cent fees plus principal is returned to the borrower, in the same execution. At maturity the fractional cent is rounded before applying a repayment. Do not send more than 120,000,000 minor units per execution. After terminal closure, unused parked spends must be recovered through the native reclaim path (not this agreement). At maturity a successful checkpoint or repayment releases the remaining reserve to the provider and stops all new draws and accrual. Outstanding principal and fees remain recorded in `overdue`; it is not a write-off and does not itself force repayment. `closed` is terminal and requires all obligations paid. There is no early termination in v0.3.0. Optional mandatory fee servicing: when service_period_seconds is nonzero, cumulative whole-cent fees accrued at each completed fixed period become due; fees already paid count. New draws are suspended while cumulative payments are below the latest due snapshot. Repayments and maturity settlement remain available; no additional charge, automatic acceleration, grace period, collateral, liquidation or collection mechanism. At most one new boundary snapshot is needed per execution even across many missed periods. Fractional fees carry forward. A disabled servicing policy preserves the original economic model. A borrower can default. No automatic clock-triggered execution: a designated executor must initiate settlement. UI or scheduler integration is separate.
+
+## Output
+
+`locked` = reserved undrawn amount; `unyt_allocation` = actual payouts (or a source-only allocation for a fresh hold); `carryover` = state; `computed_values` = public lifecycle summary. `available_minor` remains the physical reserve, while `drawable_minor` is zero when overdue servicing suspends draws. `service_arrears_minor` is the unpaid portion of the latest completed-period fee snapshot; it is not additional debt. While active, reserve + principal = capacity; after maturity reserve = 0. The conservation check equates incoming funds plus prior reserve with outgoing allocations plus new reserve. Monetary obligations are state, not funds.
+
+## Verification and limitations
+
+This is an original draft informed by the public unyt-app main branch (rave_engine Cargo.toml reported 0.16.0), the current library lockbox implementation, engine registration, rules and authoring docs, not a release-certified template. For v0.3.0, source review targets Unyt tag v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913; the app's library submodule may differ. Engine source confirms the authoritative allocation names, payload key lookup, derived previous execution, author lookup and lock single-executor requirement. Prior v0.1.0 and v0.2.0 carryover formats are intentionally incompatible: deploy only as a new agreement, never hot-replace or migrate a funded prior agreement. State carries version, agreement ID, fixed terms and cumulative fees paid; strict state bounds and exact elapsed consistency are checked. The signed commands echo terms and expire. The engine binds the recorded execution time to its action timestamp and previous action; this is not independent trusted wall-clock time. The actual Rhai code has NOT been compiled or run, and the agreement has NOT been imported or exercised in a Holochain conductor. Do not deploy with real funds until integration and security testing pass. The Python reference is independent and cannot establish Rhai compatibility or ledger correctness.
+
+From the bundle root: `python -m unittest discover -s tests -v` (see the test suite and SECURITY_REVIEW.md). Copy the template to the app checkout's smart_agreement_library/library/ directory, then run from unyt-app root `nix develop -c make unit-test`. The repository includes native and full-arc fixtures, installation instructions and an engine-recovery design under `integration/`. Build the required WASM and run the relevant test target. Confirm Rhai integer width on WASM, standard string and parse operations, actual ParkedData shape, ParkedSpendBalance preprocessing, empty aggregate roles, GetPreviousExecution on genesis, pure holds, source ownership, maturity settlement, and ledger reconciliation. Test competing successors, tampered predecessor, unauthorized/stale requests, wrong units, time regression/future dating, replay, empty aggregate inputs, executor unavailability, migration and maximum bounds. Confirm engine-level timestamp assurance; deterministic timestamp replay does not by itself guarantee honest wall-clock time.
+
+The library's authoring guidance: https://github.com/unytco/smart_agreement_library/blob/main/docs/smart_agreement_rules.md ; engine docs: https://github.com/unytco/unyt-app/blob/main/docs/rave-engine.md .
+
+## Future provider auction
+
+Separate procurement template: publish desired amount, term and expected utilisation; accept funded bids with commitment and borrowing rates, eligible duration, maximum amount and verified reliability. Minimise expected fee at published utilisation (or a disclosed stress scenario) subject to funding and concentration constraints; tie-break deterministically by a committed bid ID. Only award funded capacity and instantiate separate bilateral facilities initially. Atomic award-to-funding, bid escrow and release, privacy, evidence of performance and multi-provider draw allocation need dedicated design and tests. Do not sell unfunded commitments as guaranteed liquidity.
+================ END FILE: library/liquidity_commitment_facility/README.md ================
+
+================ BEGIN FILE: library/liquidity_commitment_facility/SECURITY_REVIEW.md ================
+Git blob: 92e2717708165e2ec71c2e9526bc891b5bf143a7; original byte count: 3865
+
+# v0.2.0 security review
+Target: Unyt v1.0.3 (5df508cf45b305ff94bf37577b9fc22d78cdf913). New deployment only.
+
+## Patched
+- Critical: use authoritative provider_spender_allocations and borrower_spender_allocations names (get_input_for_key in parked_link/mod.rs). Reject source/link mismatch, wrong author, non-base unit, sub-cent or over-bound spends. Explicitly document nested ParkedData command payload.
+- High: independently check borrower link author; require exact terms, sequence and exclusive expiry on both activation and draws.
+- Medium: strict predecessor input, state version and agreement/terms identity, exact prior time consistency, amount and lifetime fee bounds, strict output schema. Reject migration or older state.
+- Medium: fee-first repayment applies only debt due; refund surplus atomically, including at maturity. No additional debt or capital created. Fee rounding remains once at maturity.
+- Medium: string-length and batch bounds, unique sources, no arbitrary recipients.
+- Preserve existing economics: single provider, single borrower, no early cancellation, simple ACT/365, 20% maximum annual rate, fixed expiry, no post-maturity interest.
+
+## Residual deployment blockers
+1. Real RAVE/Rhai compile, native and WASM execution, schema validation and full conductor lifecycle have not run. The Python model is not evidence of ledger correctness. Confirm Rhai integer width, syntax and operation limits.
+2. Sole authorized executor can censor/withhold or delay; neither draw nor maturity triggers automatically. A borrower-operated executor shifts risk to provider; neutral executor still has liveness risk. Do not market this as unconditional guaranteed liquidity. Recovery/failover needs engine-level support for safe lock succession. Test forks and migration; no forced executor change.
+3. Unsecured credit, no mandatory interim service, no liquidation or automatic collections. Underwriting, external enforceability, collateral/guarantees are separate. Full reserve only addresses provider funding at activation. Parked funds before activation may be reclaimable according to engine policy.
+4. Timestamp integrity checks bind execution time to action and author's chain, not an independent reliable clock. Expiry/timing remain subject to engine guarantees. Test future/backdated actions and the action-vs-recorded-time boundary.
+5. Agreement creation must pin fixed terms, sole AuthorizedExecutor, correct ProvidedBy roles and Custom GetPreviousExecution. Verify code template hash, exact rules, unit conservation, lane/global configuration and all keys before funding; schemas alone do not enforce rule kind. Do not permit cross-version migration. Untrusted users should not fund an arbitrary agreement configuration.
+6. Verify native balance-spend support and source-only holds, mixed predecessor/parked refund allocations, fee/precision effects, deposit collection/reclaim and exact reconciliation. Unyt-level fees are outside the facility economics. Test stale commands, conflicting successors and replay on real conductors.
+7. No atomic auction/funding or multiple providers. Deliberately left separate.
+
+## Engine evidence
+- crates/rave_engine/src/types/entries/rave/parked_link/mod.rs: authoritative key suffix and named payload lookup.
+- crates/rave_engine/src/rhai_engine/rhai_functions/dna_helper.rs: get_spend_links_author retrieves parked link creator.
+- crates/rave_engine/src/types/entries/smart_agreement/custom_input.rs: derive_previous_execution emits null or {id, output}; migrated carry has no local id.
+- dnas/alliance/zomes/integrity/transactor/src/entries/rave/create.rs: input binding, replay, unique source conservation, authorized executor, recorded timestamp tolerance and preceding action floor.
+- crates/rave_engine/src/json_schema_validator/mod.rs: supported schema subset and unwrapping of recorded data.
+================ END FILE: library/liquidity_commitment_facility/SECURITY_REVIEW.md ================
