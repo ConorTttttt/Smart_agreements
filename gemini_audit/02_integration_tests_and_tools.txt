@@ -1,0 +1,815 @@
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 2/4
+NATIVE ENGINE, FULL-ARC CONDUCTOR TESTS AND DEPLOYMENT TOOLS
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Native and conductor fixtures are not yet compiled or executed. Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+================ BEGIN FILE: integration/install.py ================
+Git blob: de240496cc7bfbb3ecc105025fdafeb64a173347; original byte count: 2387
+
+#!/usr/bin/env python3
+"""Install v0.3 fixtures into an exact Unyt development checkout without overwrites."""
+import argparse
+from pathlib import Path
+import subprocess
+
+PIN = "5df508cf45b305ff94bf37577b9fc22d78cdf913"
+ROOT = Path(__file__).resolve().parents[1]
+NAME = "liquidity_commitment_facility"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    args = parser.parse_args()
+    app = args.app.resolve()
+    try:
+        head = subprocess.check_output(["git", "-C", str(app), "rev-parse", "HEAD"], text=True).strip()
+        if head != PIN:
+            raise ValueError(f"wrong Unyt commit: {head}; expected {PIN}")
+        library = app / "smart_agreement_library/library"
+        if not library.is_dir():
+            raise ValueError("initialise the upstream library submodule first")
+        native = app / "crates/rave_engine/src/rhai_engine/tests"
+        sweet = app / "sweettest/tests/lib_raves"
+        src = ROOT / "library" / NAME
+        writes = {}
+        for f in src.rglob("*"):
+            if f.is_file():
+                writes[library / NAME / f.relative_to(src)] = f.read_bytes()
+        for folder, sub, module in [(native, "rave_engine", "pub mod"), (sweet, "sweettest", "mod")]:
+            mod = folder / "mod.rs"
+            prior = mod.read_bytes()
+            writes[folder / (NAME + ".rs")] = (ROOT / "integration" / sub / (NAME + ".rs")).read_bytes()
+            declaration = f"{module} {NAME};".encode()
+            if not any(line.strip() == declaration for line in prior.splitlines()):
+                writes[mod] = prior.rstrip(b"\n") + b"\n" + declaration + b"\n"
+        for target, data in writes.items():
+            if target.name != "mod.rs" and target.exists() and target.read_bytes() != data:
+                raise ValueError(f"conflicting file; back up and use a fresh checkout: {target}")
+        for target, data in writes.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists() or target.read_bytes() != data:
+                target.write_bytes(data)
+        print("Installed fixtures. Run native tests, then the full-arc test; nothing has been deployed.")
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        parser.exit(2, f"install refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
+================ END FILE: integration/install.py ================
+
+================ BEGIN FILE: integration/rave_engine/liquidity_commitment_facility.rs ================
+Git blob: 037637e9f75ae6875769928cedf0419dfe7773f8; original byte count: 16901
+
+//! Copy into crates/rave_engine/src/rhai_engine/tests/ and add the module
+//! to tests/mod.rs. Targets Unyt v1.0.3. Native engine smoke tests, not conductor validation.
+//! Host records are mocked; the actual Rhai script, engine and schema validator are used.
+use super::{parked_spend, shipped_template, shipped_template_file, zome_info};
+use crate::json_schema_validator::{validate_json_schema, validate_rave_inputs};
+use crate::rhai_engine::{PresetVariables, RhaiEngine};
+use crate::types::{LinkTypes, UnitMap};
+use crate::types::entries::rave::parked_link::ParkedData;
+use ::hdk::hdk::set_hdk;
+use ::hdk::prelude::MockHdkT;
+use hdi::prelude::*;
+use serde_json::{json, Value};
+
+const START: i64 = 1_800_000_000_000_000;
+const YEAR: i64 = 31_536_000;
+const TEMPLATE: &str = "liquidity_commitment_facility";
+
+fn agent(seed: u8) -> AgentPubKey { AgentPubKey::from_raw_36(vec![seed;36]) }
+fn hash(seed: u8) -> ActionHash { ActionHash::from_raw_36(vec![seed;36]) }
+fn time(seconds: i64) -> Timestamp { Timestamp::from_micros(START + seconds * 1_000_000) }
+fn terms() -> Value {
+    json!({"provider":agent(1).to_string(),"borrower":agent(2).to_string(),
+        "executor":agent(94).to_string(),"capacity_minor":10000000,
+        "commitment_bps":100,"borrowing_bps":600,"duration_seconds":YEAR,
+        "start_timestamp":time(0).to_string(),"service_period_seconds":0})
+}
+fn command_record(author: u8, seq: u32, command: &Value) -> Record {
+    let tag = ParkedData {ct_role_id:"borrower_withdrawer".into(),amount:None,
+        payload:json!({"borrower_withdrawer":command})};
+    let index = LinkTypes::iter().position(|v|v==LinkTypes::ParkedData).unwrap() as u8;
+    let action: Action = TypedAction {
+        header: ActionHeader {author:agent(author),timestamp:time(0),action_seq:seq,
+            prev_action:Some(hash(80))},
+        data: CreateLinkData {base_address:hash(90).into(),target_address:agent(94).into(),
+            zome_index:0.into(),link_type:index.into(),tag:LinkTag(rmp_serde::to_vec(&(tag,true)).unwrap())}
+    }.into();
+    Record::new(SignedActionHashed::new_unchecked(action,Signature([0;64])),RecordEntry::NA)
+}
+fn mock_records(records: Vec<Record>) {
+    let mut mock=MockHdkT::new();
+    mock.expect_zome_info().returning(|_|Ok(zome_info()));
+    mock.expect_must_get_valid_record().returning(move |input| {
+        Ok(records.iter().find(|r|r.action_address()==&input.0).expect("unexpected record fetch").clone())
+    });
+    mock.expect_trace().returning(|_|Ok(()));
+    set_hdk(mock);
+}
+fn spend(owner:u8, seq:u32, amount:&str)->Record {
+    parked_spend(owner,seq,hash(81),time(0),UnitMap::from(vec![(0,amount)]),
+        UnitMap::new(),hash(90))
+}
+fn allocation(record:&Record,amount:&str)->Value {
+    let source=record.action_address().to_string();
+    json!({"data":{"amount":{"0":amount},"source":source},"link_hash":source})
+}
+fn cmd(op:&str,seq:i64,n:i64,deadline:i64)->Value {
+    json!({"operation":op,"expected_seq":seq,"amount_minor":n,
+        "valid_until":time(deadline).to_string(),"terms":terms()})
+}
+fn command_input(record:&Record,c:Value)->Value {
+    json!({"data":c,"link_hash":record.action_address().to_string()})
+}
+fn input(op:&str,prev:Value,provider:Vec<Value>,payment:Vec<Value>,commands:Vec<Value>)->Value {
+    json!({"inputs":{"terms":{"data":terms()},"previous_execution":{"data":prev},"operation":{"data":op}},
+        "consumed_inputs":{"provider_spender_allocations":provider,
+            "borrower_spender_allocations":payment,"borrower_withdrawer":commands}})
+}
+fn run(input:&Value,t:i64)->ExternResult<Value> { run_at(input,time(t)) }
+fn run_at(input:&Value,at:Timestamp)->ExternResult<Value> {
+    let script=shipped_template(TEMPLATE);
+    let result=RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
+        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:at}))?;
+    Ok(serde_json::to_value(result.output).unwrap())
+}
+fn checked(input:&Value,t:i64)->Value {
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"runtime_input_signature.json")).unwrap();
+    validate_rave_inputs(&signature,input).expect("runtime schema");
+    let out=run(input,t).expect("Rhai engine execution");
+    let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"output_signature.json")).unwrap();
+    for key in ["computed_values","carryover"] {
+        validate_json_schema(&signature["properties"][key],&out[key]).expect("output sub-schema");
+    }
+    out
+}
+fn prev(seed:u8,out:&Value)->Value {json!({"id":hash(seed).to_string(),"output":out})}
+
+fn activate()->Value {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let request=command_record(2,2,&c);
+    let i=input("activate",Value::Null,vec![allocation(&money,"100000")],vec![],
+        vec![command_input(&request,c)]);
+    mock_records(vec![money,request]);
+    let out=checked(&i,0);
+    assert_eq!(out["locked"]["0"],"100000");
+    assert_eq!(out["carryover"]["principal"],0);
+    out
+}
+
+#[test]
+fn facility_activate_draw_repay_mature_full_native_arc() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    assert_eq!(b["locked"]["0"],"60000");
+    assert_eq!(b["carryover"]["principal"],4_000_000);
+    // At maturity, 3,000 fees plus 40,000 principal are due.
+    // 44,000 paid: release 60,000 reserve + 43,000 to provider, refund 1,000.
+    let money=spend(2,4,"44000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"44000")],vec![]);
+    mock_records(vec![money]);
+    let c=checked(&i,YEAR);
+    assert!(c["locked"].is_null());
+    assert_eq!(c["carryover"]["status"],"closed");
+    assert_eq!(c["computed_values"]["refunded_minor"],100_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"103000");
+    assert_eq!(c["unyt_allocation"][1]["amounts"]["0"],"1000");
+    let i=input("checkpoint",prev(32,&c),vec![],vec![],vec![]);
+    assert!(run(&i,YEAR+1).is_err());
+}
+
+#[test]
+fn facility_rejects_wrong_author_stale_expired_and_changed_terms() {
+    let a=activate();
+    for (author,seq,deadline,change) in [(3,1,60,false),(2,0,60,false),(2,1,1,false),(2,1,60,true)] {
+        let mut c=cmd("draw",seq,100,deadline);
+        if change {c["terms"]["borrowing_bps"]=json!(1);}
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        assert!(run(&i,1).is_err());
+    }
+}
+#[test]
+fn facility_rejects_source_mismatch_missing_predecessor_and_bad_state() {
+    let money=spend(1,1,"100000");
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,2,&c);
+    let mut bad=allocation(&money,"100000");
+    bad["data"]["source"]=json!(hash(50).to_string());
+    let i=input("activate",Value::Null,vec![bad],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![money,req]);
+    assert!(run(&i,0).is_err());
+    let mut a=activate();
+    let mut i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    i["inputs"].as_object_mut().unwrap().remove("previous_execution");
+    assert!(run(&i,1).is_err());
+    a["carryover"]["fees_paid_total"]=json!(20_000_001);
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    assert!(run(&i,1).is_err());
+}
+
+fn with_terms(mut i:Value, terms:&Value)->Value {
+    i["inputs"]["terms"]["data"]=terms.clone();
+    i
+}
+fn activation_for(terms:&Value, at:Timestamp)->Value {
+    let money=spend(1,1,"100000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=terms.clone();
+    let request=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"100000")],
+        vec![],vec![command_input(&request,c)]),terms);
+    mock_records(vec![money,request]);
+    run_at(&i,at).expect("activation")
+}
+#[test]
+fn facility_subsecond_draw_repay_preserves_exact_numerator() {
+    let a=activate();
+    let c=cmd("draw",1,10_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=run_at(&i,Timestamp::from_micros(START+100)).expect("subsecond draw");
+    let money=spend(2,4,"100000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"100000")],vec![]);
+    mock_records(vec![money]);
+    let out=run_at(&i,Timestamp::from_micros(START+900000)).expect("subsecond repayment");
+    let s=&out["carryover"];
+    let total=(s["fees"].as_i64().unwrap()+s["fees_paid_total"].as_i64().unwrap()) as i128 *315_360_000_000_000_000i128
+        +s["remainder"].as_i64().unwrap() as i128*1_000_000+s["remainder_us"].as_i64().unwrap() as i128;
+    assert_eq!(total,1_000_000_000i128*100+6_000_000_000i128*899900);
+    assert_eq!(s["principal"],0);
+}
+#[test]
+fn facility_timestamp_fraction_rollover_and_maturity() {
+    let mut t=terms();
+    t["start_timestamp"]=json!(Timestamp::from_micros(START+900000).to_string());
+    let a=activation_for(&t,Timestamp::from_micros(START+900000));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let out=run_at(&i,Timestamp::from_micros(START+1_100_000)).expect("fraction rollover");
+    assert_eq!(out["computed_values"]["elapsed_microseconds"],200000);
+}
+#[test]
+fn facility_service_arrears_suspend_and_repayment_cures() {
+    let mut t=terms();
+    t["service_period_seconds"]=json!(2_592_000);
+    let a=activation_for(&t,time(0));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let b=checked(&i,2_592_000);
+    assert_eq!(b["computed_values"]["service_arrears_minor"],8219);
+    assert_eq!(b["computed_values"]["drawable_minor"],0);
+    let mut c=cmd("draw",2,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(31,&b),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let e=run(&i,2_592_000).expect_err("arrears must suspend draws");
+    assert!(format!("{e:?}").contains("fee servicing arrears"),"{e:?}");
+    let money=spend(2,4,"82.19");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"82.19")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,2_592_000);
+    assert_eq!(d["computed_values"]["service_arrears_minor"],0);
+    assert_eq!(d["computed_values"]["drawable_minor"],10_000_000);
+    let mut c=cmd("draw",3,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,5,&c);
+    let i=with_terms(input("draw",prev(32,&d),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let out=checked(&i,2_592_000);
+    assert_eq!(out["carryover"]["principal"],100);
+}
+
+#[test]
+fn facility_checkpoint_maturity_then_overdue_repay() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let i=input("checkpoint",prev(31,&b),vec![],vec![],vec![]);
+    let c=checked(&i,YEAR);
+    assert_eq!(c["carryover"]["status"],"overdue");
+    assert_eq!(c["carryover"]["principal"],4_000_000);
+    assert_eq!(c["carryover"]["fees"],300_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"60000");
+    assert!(c["locked"].is_null());
+    let money=spend(2,4,"43000");
+    let i=input("repay",prev(32,&c),vec![],vec![allocation(&money,"43000")],vec![]);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR+1);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"43000");
+    assert_eq!(d["carryover"]["fees_paid_total"],300_000);
+}
+
+fn refused(i:&Value,t:i64,reason:&str) {
+    let e=run(i,t).expect_err("operation must be refused");
+    assert!(format!("{e:?}").contains(reason),"expected {reason}, got {e:?}");
+}
+
+#[test]
+fn facility_adversarial_draw_refusals_are_specific() {
+    let a=activate();
+    for (author,seq,deadline,n,t,reason) in [
+        (3,1,60,100,1,"wrong command author"),
+        (2,0,60,100,1,"stale or invalid command"),
+        (2,1,1,100,1,"expired command"),
+        (2,1,60,0,1,"draw exceeds available liquidity"),
+        (2,1,60,10_000_001,1,"draw exceeds available liquidity"),
+        (2,1,YEAR+1,100,YEAR,"draw unavailable at maturity"),
+    ] {
+        let c=cmd("draw",seq,n,deadline);
+        let req=command_record(author,4,&c);
+        let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+        mock_records(vec![req]);
+        refused(&i,t,reason);
+    }
+}
+
+#[test]
+fn facility_adversarial_spend_inputs_are_refused() {
+    let a=activate();
+    let money=spend(2,4,"1");
+    let entry=allocation(&money,"1");
+    let mut wrong_unit=entry.clone();
+    wrong_unit["data"]["amount"]=json!({"1":"1"});
+    let mut fractional=entry.clone();
+    fractional["data"]["amount"]=json!({"0":"0.001"});
+    let mut zero=entry.clone();
+    zero["data"]["amount"]=json!({"0":"0"});
+    let mut negative=entry.clone();
+    negative["data"]["amount"]=json!({"0":"-1"});
+    let mut wrong_source=entry.clone();
+    wrong_source["data"]["source"]=json!(hash(50).to_string());
+    for (entries,reason) in [
+        (vec![wrong_unit],"base unit only"),
+        (vec![fractional],"sub-cent amount unsupported"),
+        (vec![zero],"zero spend"),
+        (vec![negative],"invalid amount digit"),
+        (vec![wrong_source],"spend source mismatch"),
+        (vec![entry.clone(),entry.clone()],"duplicate source"),
+        (vec![entry.clone();33],"invalid spend batch"),
+    ] {
+        mock_records(vec![money.clone()]);
+        let i=input("repay",prev(30,&a),vec![],entries,vec![]);
+        refused(&i,1,reason);
+    }
+    // These deliberately altered input values exercise script checks, not
+    // the integrity zome's separate authoritative link-data re-derivation.
+}
+
+#[test]
+fn facility_adversarial_predecessor_corruption_is_refused() {
+    let a=activate();
+    for (key,value,reason) in [
+        ("state_version",json!(2),"incompatible predecessor or terms"),
+        ("agreement",json!(hash(40).to_string()),"incompatible predecessor or terms"),
+        ("principal",json!(10_000_001),"bad prior state"),
+        ("remainder_us",json!(1_000_000),"bad prior state"),
+        ("service_due_total",json!(1),"bad prior state"),
+        ("last_elapsed_us",json!(1),"prior elapsed mismatch"),
+    ] {
+        let mut corrupt=a.clone();
+        corrupt["carryover"][key]=value;
+        let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+        refused(&i,1,reason);
+    }
+    let mut corrupt=a.clone();
+    corrupt["locked"]["0"]=json!("99999");
+    let i=input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]);
+    refused(&i,1,"prior lock mismatch");
+    let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    refused(&i,0,"checkpoint must advance contractual time");
+    refused(&i,-1,"execution before start");
+}
+
+#[test]
+fn facility_maximum_valid_spend_batch_runs_under_default_budget() {
+    let records:Vec<Record>=(1..=32).map(|n|spend(1,n,"3125")).collect();
+    let funding=records.iter().map(|r|allocation(r,"3125")).collect();
+    let c=cmd("activate",0,0,60);
+    let req=command_record(2,40,&c);
+    let i=input("activate",Value::Null,funding,vec![],vec![command_input(&req,c)]);
+    let mut all=records; all.push(req);
+    mock_records(all);
+    let a=checked(&i,0);
+    assert_eq!(a["locked"]["0"],"100000");
+    assert_eq!(a["unyt_allocation"][0]["sources"].as_array().unwrap().len(),32);
+}
+
+#[test]
+fn facility_maximum_contractual_fee_and_full_refund_boundary() {
+    let mut t=terms();
+    t["capacity_minor"]=json!(100_000_000);
+    t["commitment_bps"]=json!(2000);
+    t["borrowing_bps"]=json!(2000);
+    let money=spend(1,1,"1000000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"1000000")],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![money,req]);
+    let a=checked(&i,0);
+    let mut c=cmd("draw",1,100_000_000,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let money=spend(2,4,"1200000");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"1200000")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["computed_values"]["fees_paid_total_minor"],20_000_000);
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"1200000");
+    assert_eq!(d["computed_values"]["refunded_minor"],0);
+}
+================ END FILE: integration/rave_engine/liquidity_commitment_facility.rs ================
+
+================ BEGIN FILE: integration/sweettest/liquidity_commitment_facility.rs ================
+Git blob: db68ac1bb48e064abb97aed553685be45761e854; original byte count: 8923
+
+//! Full-arc conductor regression: real balance spends, consumed commands,
+//! locked reserve, deposits and maturity. Targets v1.0.3; not yet executed.
+use sweettest::prelude::*;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn clock_us() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros().try_into().unwrap()
+}
+
+async fn run(executor:&UnytAgent,ea:&ActionHash,inputs:Value)->Result<(RAVE,ActionHashB64)> {
+    let (r,h)=executor.execute_rave(RAVEExecuteInputs{
+        executor_inputs:inputs,ea_id:ea.clone(),links:vec![],
+        global_definition:definition_in_force(executor).await?,
+        lane_definitions:vec![],strategy:GetStrategy::Network
+    }).await?.expect();
+    Ok((r,h.into()))
+}
+fn locked(r:&RAVE)->String {
+    r.output.locked.as_ref().and_then(|m|m.get("0")).map(|v|v.to_string()).unwrap_or_else(||"0".into())
+}
+fn state(r:&RAVE)->&Value {r.output.carryover.as_ref().expect("carryover")}
+fn paid(r:&RAVE,receiver:&UnytAgent)->String {
+    let key=receiver.pubkey.to_string();
+    // At most one monetary allocation per receiver in this template.
+    r.output.unyt_allocation.as_ref().into_iter().flatten()
+        .find(|a|a.receiver.to_string()==key)
+        .and_then(|a|a.amounts.get("0")).map(|v|v.to_string()).unwrap_or_else(||"0".into())
+}
+async fn park(who:&UnytAgent,executor:&UnytAgent,ea:&ActionHash,role:&str,amount:&str)->Result<()> {
+    who.create_parked_spend(CreateParkedSpendInput{
+        ea_id:ea.clone(),executor:Some(executor.pubkey.clone()),ct_role_id:Some(role.into()),
+        amount:UnitMap::from(vec![(0,amount)]),spender_payload:json!({}),lane_definitions:vec![]
+    }).await?.expect();
+    Ok(())
+}
+async fn command(who:&UnytAgent,executor:&UnytAgent,ea:&ActionHash,terms:&Value,op:&str,seq:i64,n:i64,deadline:&str)->Result<()> {
+    who.create_parked_link(CreateParkedLinkInput{
+        ea_id:ea.clone(),executor:Some(executor.pubkey.clone()),
+        parked_link_type:ParkedLinkType::ParkedData((ParkedData{
+            ct_role_id:"borrower_withdrawer".into(),amount:None,
+            payload:json!({"borrower_withdrawer":{
+                "operation":op,"expected_seq":seq,"amount_minor":n,
+                "valid_until":deadline,"terms":terms
+            }})
+        },true))
+    }).await?.expect();
+    Ok(())
+}
+async fn balance(who:&UnytAgent)->Result<String> {
+    let ledger=who.get_ledger().await?.result;
+    Ok(ledger.balance.get("0").map(|v|v.to_string()).unwrap_or_else(||"0".into()))
+}
+async fn create_facility(executor:&UnytAgent,provider:&UnytAgent,borrower:&UnytAgent,terms:&Value)->Result<ActionHash> {
+    let mut ct:CodeTemplate=RaveTemplate::load("liquidity_commitment_facility")?.into();
+    ct.version=semver::Version::new(0,3,0);
+    let ct_id=executor.create_code_template(ct).await?.expect();
+    let roles=serde_json::from_value(json!([
+        {"ct_role_id":"provider_spender","display_name":"Provider","description":"Funds reserve","qualification":{"Authorized":[provider.pubkey.to_string()]}},
+        {"ct_role_id":"borrower_spender","display_name":"Borrower payment","description":"Repays","qualification":{"Authorized":[borrower.pubkey.to_string()]}},
+        {"ct_role_id":"borrower_withdrawer","display_name":"Borrower command","description":"Authorises draws","qualification":{"Authorized":[borrower.pubkey.to_string()]}}
+    ]))?;
+    let input_rules=serde_json::from_value(json!([
+        {"name":"provider_spender_allocations","instruction":{"ProvidedBy":"provider_spender"}},
+        {"name":"borrower_spender_allocations","instruction":{"ProvidedBy":"borrower_spender"}},
+        {"name":"borrower_withdrawer","instruction":{"ProvidedBy":"borrower_withdrawer"}},
+        {"name":"terms","instruction":{"Fixed":terms}},
+        {"name":"previous_execution","instruction":{"Custom":"GetPreviousExecution"}},
+        {"name":"operation","instruction":{"ExecutorProvided":null}}
+    ]))?;
+    let agreement=SmartAgreement{
+        title:"Liquidity facility conductor regression".into(),version:semver::Version::new(0,3,0),
+        code_template_id:ct_id,input_rules,roles,
+        executor_rules:ExecutorRules::AuthorizedExecutor(executor.pubkey.clone().into()),
+        tags:vec![],permissions:serde_json::from_value(json!({"Default":null}))?
+    };
+    Ok(executor.create_smart_agreement(agreement).await?.expect())
+}
+
+#[tokio::test(flavor="multi_thread")]
+async fn liquidity_commitment_facility_lifecycle_full_arc()->Result<()> {
+    let mut env=TestEnv::new().await;
+    let mut credit=HashMap::new();credit.insert("0".into(),"100000".into());
+    env.setup_test_env(4,ArcMode::Full,Some(credit),Some(vec![])).await?;
+    let seed=&env.agents[0];let provider=&env.agents[1];let borrower=&env.agents[2];let executor=&env.agents[3];
+
+    // The facility requires balance spends, not newly issued credit. Seed both
+    // parties with collected positive funds via the upstream credit lockbox.
+    let seed_ea=create_lockbox(seed).await?;
+    env.await_consistency().await?;
+    for (receiver,amount) in [(provider,"1000"),(borrower,"100")] {
+        park(seed,seed,&seed_ea,"locker_spender",amount).await?;
+        env.await_consistency().await?;
+        let (_,h)=run(seed,&seed_ea,json!({"unlock":false,"payout_amount":amount,"payout_receiver":receiver.pubkey.to_string()})).await?;
+        env.await_consistency().await?;
+        receiver.create_receipt_from_rave(&h).await?.expect();
+        env.await_consistency().await?;
+    }
+    assert_eq!(balance(provider).await?,"1000");
+    assert_eq!(balance(borrower).await?,"100");
+
+    // Zero rates isolate real ledger conservation from wall-clock variation.
+    // Nonzero fee/time boundaries are covered by the native engine fixture.
+    let start=clock_us();
+    let duration=180i64;
+    let deadline=Timestamp::from_micros(start+duration*1_000_000).to_string();
+    let terms=json!({
+        "provider":provider.pubkey.to_string(),"borrower":borrower.pubkey.to_string(),
+        "executor":executor.pubkey.to_string(),"capacity_minor":100000,
+        "commitment_bps":0,"borrowing_bps":0,"start_timestamp":Timestamp::from_micros(start).to_string(),
+        "duration_seconds":duration,"service_period_seconds":0
+    });
+    let ea=create_facility(executor,provider,borrower,&terms).await?;
+    env.await_consistency().await?;
+    park(provider,executor,&ea,"provider_spender","1000").await?;
+    command(borrower,executor,&ea,&terms,"activate",0,0,&deadline).await?;
+    env.await_consistency().await?;
+    let (a,_)=run(executor,&ea,json!({"operation":"activate"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&a),"1000");assert_eq!(state(&a)["principal"],0);
+    assert_eq!(balance(provider).await?,"0");
+
+    command(borrower,executor,&ea,&terms,"draw",1,40000,&deadline).await?;
+    env.await_consistency().await?;
+    let (b,h)=run(executor,&ea,json!({"operation":"draw"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&b),"600");assert_eq!(paid(&b,borrower),"400");
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(borrower).await?,"500");
+
+    park(borrower,executor,&ea,"borrower_spender","200").await?;
+    env.await_consistency().await?;
+    let (c,_)=run(executor,&ea,json!({"operation":"repay"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&c),"800");assert_eq!(state(&c)["principal"],20000);
+    assert_eq!(balance(borrower).await?,"300");
+
+    command(borrower,executor,&ea,&terms,"draw",3,10000,&deadline).await?;
+    env.await_consistency().await?;
+    let (d,h)=run(executor,&ea,json!({"operation":"draw"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&d),"700");assert_eq!(paid(&d,borrower),"100");
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(borrower).await?,"400");
+
+    // A repayment crosses maturity, paying both the prior reserve and principal
+    // to the provider, with an excess refund to the borrower in the same RAVE.
+    let remaining=(start+duration*1_000_000-clock_us()).max(0);
+    tokio::time::sleep(Duration::from_micros((remaining+1_000_000) as u64)).await;
+    park(borrower,executor,&ea,"borrower_spender","350").await?;
+    env.await_consistency().await?;
+    let (e,h)=run(executor,&ea,json!({"operation":"repay"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(state(&e)["status"],"closed");
+    assert_eq!(locked(&e),"0");assert_eq!(paid(&e,provider),"1000");assert_eq!(paid(&e,borrower),"50");
+    provider.create_receipt_from_rave(&h).await?.expect();
+    borrower.create_receipt_from_rave(&h).await?.expect();
+    env.await_consistency().await?;
+    assert_eq!(balance(provider).await?,"1000");
+    assert_eq!(balance(borrower).await?,"100");
+    assert!(run(executor,&ea,json!({"operation":"checkpoint"})).await.is_err());
+    Ok(())
+}
+================ END FILE: integration/sweettest/liquidity_commitment_facility.rs ================
+
+================ BEGIN FILE: tools/facility_audit.py ================
+Git blob: ee0c85a6e1f3ab78f3d58818ef5522b2957237ab; original byte count: 3911
+
+"""Compare trusted record exports with local v0.3.0 source. Not a chain verifier."""
+import argparse
+import json
+from pathlib import Path
+import struct
+from facility_preflight import build, hash_shape, require, EXAMPLE
+
+
+def unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        require(key not in out, f'duplicate JSON key: {key}')
+        out[key] = value
+    return out
+
+
+def load(path):
+    def reject_constant(value):
+        raise ValueError(f'non-JSON number: {value}')
+    return json.loads(Path(path).read_text(encoding='utf-8'),
+                      object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def exact(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def unit_enum(value, name):
+    # Serde unit variants serialize as strings; old template files use null tags.
+    return name if value == name or exact(value) == exact({name: None}) else value
+
+
+def normal_agreement(value):
+    value = json.loads(exact(value))
+    value['permissions'] = unit_enum(value['permissions'], 'Default')
+    for rule in value['input_rules']:
+        rule['instruction'] = unit_enum(rule['instruction'], 'ExecutorProvided')
+    return value
+
+
+def compare_fields(expected, actual):
+    require(isinstance(actual, dict), 'record export must be an object')
+    for key, value in expected.items():
+        require(key in actual and exact(actual[key]) == exact(value), f'record mismatch: {key}')
+
+
+def msgpack_string(text):
+    raw = text.encode('utf-8')
+    n = len(raw)
+    if n <= 31:
+        head = bytes([0xa0 | n])
+    elif n <= 255:
+        head = b'\xd9' + bytes([n])
+    elif n <= 65535:
+        head = b'\xda' + struct.pack('>H', n)
+    else:
+        head = b'\xdb' + struct.pack('>I', n)
+    return list(head + raw)
+
+
+def expected_template(template_id, directory):
+    directory = Path(directory)
+    hash_shape(template_id, b'\x84\x29\x24')
+    options = load(directory / 'other_options.json')
+    options['permissions'] = unit_enum(options['permissions'], 'Default')
+    # Rust RaveTemplate::load reads the UTF-8 file and rmp_serde::to_vec encodes a string.
+    script = (directory / 'execution_code.rhai').read_bytes().decode('utf-8')
+    return dict(id=template_id, version='0.3.0', execution_engine='Rhai',
+                execution_code=msgpack_string(script), **options,
+                **{name: load(directory / (name + '.json')) for name in
+                   ('agreement_definition_input', 'runtime_input_signature', 'output_signature')})
+
+
+def audit(terms, template_id, agreement_id, agreement, template, directory):
+    hash_shape(agreement_id, b'\x84\x29\x24')
+    expected = normal_agreement(build(terms, template_id, load(Path(directory) / 'agreements/example_agreement_rules.json')))
+    expected['id'] = agreement_id
+    expected['fulfilled'] = False
+    compare_fields(expected, normal_agreement(agreement))
+    observed = dict(template)
+    observed['permissions'] = unit_enum(observed['permissions'], 'Default')
+    observed['execution_engine'] = unit_enum(observed['execution_engine'], 'Rhai')
+    compare_fields(expected_template(template_id, directory), observed)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('terms', type=Path)
+    p.add_argument('template_id')
+    p.add_argument('agreement_id')
+    p.add_argument('agreement_export', type=Path)
+    p.add_argument('template_export', type=Path)
+    a = p.parse_args()
+    try:
+        audit(load(a.terms), a.template_id, a.agreement_id, load(a.agreement_export),
+              load(a.template_export), EXAMPLE.parents[1])
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        p.exit(2, f'audit refused: {e}\n')
+    print('Exports match local code and rules. Independently verify record authenticity, fresh state and conserved unit identity before funding.')
+
+
+if __name__ == '__main__':
+    main()
+================ END FILE: tools/facility_audit.py ================
+
+================ BEGIN FILE: tools/facility_preflight.py ================
+Git blob: 7d5c060210e1bbd7db8e8d3ad25317bcf9ad0ba1; original byte count: 4340
+
+"""Create and compare a facility rule set before funding; not an on-chain verifier."""
+import argparse
+import base64
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / 'library/liquidity_commitment_facility/agreements/example_agreement_rules.json'
+KEYS = {'provider','borrower','executor','capacity_minor','commitment_bps','borrowing_bps','start_timestamp','duration_seconds','service_period_seconds'}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def hash_shape(value, prefix):
+    require(isinstance(value,str) and re.fullmatch(r'u[A-Za-z0-9_-]{52}',value), 'invalid HoloHash encoding')
+    raw=base64.urlsafe_b64decode(value[1:])
+    require(len(raw)==39 and raw[:3]==prefix, 'incorrect HoloHash type')
+    # This is a structural check, not Holochain checksum or chain verification.
+
+
+def validate_terms(terms):
+    require(isinstance(terms,dict) and set(terms)==KEYS,'exact terms fields required')
+    for field in ('provider','borrower','executor'):
+        hash_shape(terms[field],b'\x84\x20\x24')
+    require(terms['provider']!=terms['borrower'],'distinct provider and borrower required')
+    def bound(key,lo,hi):
+        v=terms[key]
+        require(type(v) is int and lo<=v<=hi, f'invalid {key}')
+    bound('capacity_minor',1,100_000_000)
+    bound('duration_seconds',1,31_536_000)
+    bound('commitment_bps',0,2000)
+    bound('borrowing_bps',terms['commitment_bps'],2000)
+    bound('service_period_seconds',0,terms['duration_seconds'])
+    require(terms['service_period_seconds']==0 or terms['service_period_seconds']>=60,'service period must be zero or >=60 seconds')
+    t=terms['start_timestamp']
+    require(isinstance(t,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})',t),'RFC3339 microsecond timestamp required')
+    datetime.fromisoformat(t)
+    return terms.copy()
+
+
+def build(terms, template_hash, example):
+    terms=validate_terms(terms)
+    hash_shape(template_hash,b'\x84\x29\x24')
+    out=json.loads(json.dumps(example))
+    out['title']='Liquidity Commitment Facility v0.3.0'
+    out['version']='0.3.0'
+    out['code_template_id']=template_hash
+    out['executor_rules']={'AuthorizedExecutor':terms['executor']}
+    out['input_rules']=[
+        {'name':'provider_spender_allocations','instruction':{'ProvidedBy':'provider_spender'}},
+        {'name':'borrower_spender_allocations','instruction':{'ProvidedBy':'borrower_spender'}},
+        {'name':'borrower_withdrawer','instruction':{'ProvidedBy':'borrower_withdrawer'}},
+        {'name':'terms','instruction':{'Fixed':terms}},
+        {'name':'previous_execution','instruction':{'Custom':'GetPreviousExecution'}},
+        {'name':'operation','instruction':{'ExecutorProvided':None}},
+    ]
+    owners={'provider_spender':terms['provider'],'borrower_spender':terms['borrower'],'borrower_withdrawer':terms['borrower']}
+    require([r['ct_role_id'] for r in out['roles']]==list(owners),'unexpected example roles')
+    for role in out['roles']:
+        role['qualification']={'Authorized':[owners[role['ct_role_id']]]}
+    return out
+
+
+def compare(expected, published):
+    from facility_audit import normal_agreement, compare_fields
+    compare_fields(normal_agreement(expected), normal_agreement(published))
+    # Extra metadata (id/author/published_at) is normal in SmartAgreementExt.
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('terms',type=Path)
+    parser.add_argument('template_hash',help='Independently verified on-chain CodeTemplate ActionHash')
+    parser.add_argument('--published',type=Path,help='Freshly retrieved published agreement JSON object')
+    args=parser.parse_args()
+    try:
+        from facility_audit import load
+        expected=build(load(args.terms),args.template_hash,load(EXAMPLE))
+        if args.published:
+            compare(expected,load(args.published))
+            print('Agreement configuration matches; use facility_audit.py for template bytes, and independently verify chain records and unit definitions.')
+        else:
+            print(json.dumps(expected,indent=2))
+    except (ValueError,KeyError,TypeError,OSError) as e:
+        parser.exit(2,f'preflight rejected: {e}\n')
+
+
+if __name__=='__main__': main()
+================ END FILE: tools/facility_preflight.py ================

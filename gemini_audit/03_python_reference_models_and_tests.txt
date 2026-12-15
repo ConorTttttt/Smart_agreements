@@ -1,0 +1,698 @@
+LIQUIDITY COMMITMENT FACILITY v0.3.0 | AUDIT BUNDLE 3/4
+PYTHON REFERENCE MODELS AND OFFLINE TESTS
+Snapshot: 7888923578c40adb38a9c5c79e835931514bac0a
+Reference-model testing does not establish actual Rhai execution or conductor validation. Older v0.2 reference tests remain included. Source blocks preserve original text and paths. Original Git blob IDs and byte counts identify each source.
+
+================ BEGIN FILE: tests/reference_model.py ================
+Git blob: 52a7ce454e05f03364e2060c9fc81bc06b5fc105; original byte count: 2323
+
+"""Independent economic reference, NOT a Rhai or conductor test."""
+from dataclasses import dataclass
+from fractions import Fraction
+
+YEAR = 365 * 86400
+DEN = YEAR * 10000
+
+@dataclass
+class Facility:
+    cap: int = 10_000_000
+    cr: int = 100
+    br: int = 600
+    term: int = YEAR
+    reserve: int = 10_000_000
+    principal: int = 0
+    fees: int = 0
+    remainder: int = 0
+    elapsed: int = 0
+    status: str = 'active'
+    paid_provider: int = 0
+    fees_paid_total: int = 0
+    last_actual: int = 0
+    last_refund: int = 0
+
+    def step(self, t, op='checkpoint', n=0):
+        import copy
+        x = copy.copy(self)
+        assert x.status != 'closed' and t >= x.last_actual
+        x.last_actual = t
+        t = min(t, x.term)
+        x.last_refund = 0
+        old = x.reserve
+        payout = 0
+        draw = 0
+        if x.status == 'active':
+            q = ((x.cap-x.principal)*x.cr + x.principal*x.br)*(t-x.elapsed) + x.remainder
+            f, x.remainder = divmod(q, DEN)
+            x.fees += f
+            if t == x.term:
+                x.fees += bool(x.remainder)
+                x.remainder = 0
+                payout += x.reserve
+                x.reserve = 0
+                x.status = 'overdue'
+        if op == 'draw':
+            assert x.status == 'active' and 0 < n <= x.reserve
+            x.reserve -= n
+            x.principal += n
+            draw = n
+        elif op == 'repay':
+            assert 0 < n <= 120_000_000
+            applied = min(n, x.fees+x.principal)
+            x.last_refund = n-applied
+            draw = x.last_refund
+            f = min(x.fees, applied)
+            x.fees -= f
+            x.fees_paid_total += f
+            p = applied-f
+            x.principal -= p
+            payout += f
+            if x.status == 'active': x.reserve += p
+            else: payout += p
+        else: assert op == 'checkpoint' and n == 0
+        if x.status == 'overdue' and not (x.principal or x.fees): x.status = 'closed'
+        x.elapsed = t
+        assert old+(n if op=='repay' else 0) == x.reserve+payout+draw
+        assert x.reserve+x.principal == x.cap if x.status == 'active' else x.reserve == 0
+        assert x.fees + x.fees_paid_total <= (x.cap*x.br+9999)//10000
+        x.paid_provider += payout
+        self.__dict__.update(x.__dict__)
+        return payout, draw
+================ END FILE: tests/reference_model.py ================
+
+================ BEGIN FILE: tests/test_combined_lifecycle.py ================
+Git blob: e523cee4d727c7ff27d90a5c6df65730b2783400; original byte count: 4856
+
+"""Cross-check v0.3 fee model against an independent unbounded ledger oracle."""
+import random
+import unittest
+from dataclasses import replace
+from test_v03_precision_servicing import Facility, FULL, US, YEAR
+
+
+class Oracle:
+    def __init__(self, f):
+        self.cap, self.cr, self.br, self.term, self.period = f.cap, f.cr, f.br, f.term, f.period
+        self.t = f.t
+        self.p = self.fees_paid = self.numerator = self.due = 0
+        self.reserve = self.cap
+        self.provider_out = self.borrower_out = self.borrower_in = 0
+        self.mature = False
+
+    def step(self, t, op, n):
+        assert self.t <= t <= self.term
+        assert not self.mature
+        rate = self.cap*self.cr + self.p*(self.br-self.cr)
+        b = t//self.period*self.period if self.period else 0
+        if b > self.t:
+            self.due = (self.numerator + rate*(b-self.t))//FULL
+        self.numerator += rate*(t-self.t)
+        self.t = t
+        gross = self.numerator//FULL
+        if t == self.term:
+            gross = (self.numerator+FULL-1)//FULL
+            self.provider_out += self.reserve
+            self.reserve = 0
+            self.mature = True
+        fees = gross-self.fees_paid
+        if op == 'draw':
+            assert not self.mature and self.fees_paid >= self.due and 0 < n <= self.reserve
+            self.reserve -= n
+            self.p += n
+            self.borrower_out += n
+        elif op == 'repay':
+            self.borrower_in += n
+            fee_paid = min(fees,n)
+            principal = min(n-fee_paid,self.p)
+            self.fees_paid += fee_paid
+            self.provider_out += fee_paid
+            self.p -= principal
+            if self.mature:
+                self.provider_out += principal
+            else:
+                self.reserve += principal
+            self.borrower_out += n-fee_paid-principal
+        else:
+            assert op == 'checkpoint'
+        assert self.cap+self.borrower_in == self.reserve+self.provider_out+self.borrower_out
+        if not self.mature:
+            assert self.reserve+self.p == self.cap
+        return gross-self.fees_paid
+
+
+class CombinedLifecycle(unittest.TestCase):
+    def test_randomised_combined_lifecycle(self):
+        rng = random.Random(6301)
+        for _ in range(200):
+            cap = rng.randint(1,100_000_000)
+            br = rng.randint(0,2000)
+            cr = rng.randint(0,br)
+            period = rng.choice([0,60*US,86400*US,30*86400*US])
+            term = YEAR*US
+            f = Facility(cap=cap,cr=cr,br=br,period=period,term=term,t=rng.randrange(term//10))
+            oracle = Oracle(f)
+            times = sorted(rng.randrange(f.t,term) for _ in range(80)) + [term]
+            for t in times:
+                op = rng.choice(['draw','repay','checkpoint'])
+                n = rng.randint(1,max(1,cap-f.p)) if op == 'draw' else rng.randint(1,120_000_000)
+                if t == term or (op == 'checkpoint' and t == f.t):
+                    op = 'repay'
+                if op == 'draw':
+                    rate = cap*cr + oracle.p*(br-cr)
+                    boundary = t//period*period if period else 0
+                    due = ((oracle.numerator + rate*(boundary-oracle.t))//FULL
+                           if boundary > oracle.t else oracle.due)
+                    eligible = oracle.fees_paid >= due and n <= oracle.reserve
+                    if eligible:
+                        candidate = f.step(t,op,n)
+                    else:
+                        with self.assertRaises(AssertionError): f.step(t,op,n)
+                        op = 'repay'
+                        n = rng.randint(1,120_000_000)
+                        candidate = f.step(t,op,n)
+                else:
+                    candidate = f.step(t,op,n)
+                fees = oracle.step(t,op,n)
+                f = candidate
+                self.assertEqual((f.p,f.paid,f.fees,f.due),(oracle.p,oracle.fees_paid,fees,oracle.due))
+                remainder = 0 if t == term else oracle.numerator % FULL
+                self.assertEqual(f.hi*US+f.lo,remainder)
+                self.assertLessEqual(f.fees+f.paid,(cap*br+9999)//10000)
+            self.assertTrue(oracle.mature)
+            self.assertEqual(oracle.reserve,0)
+
+    def test_rejected_draw_is_atomic_in_reference_model(self):
+        f = Facility()
+        saved = replace(f)
+        with self.assertRaises(AssertionError): f.step(f.period,'draw',1)
+        self.assertEqual(f,saved)
+
+    def test_full_draw_at_maximum_rate_and_maturity(self):
+        f = Facility(cap=100_000_000,cr=2000,br=2000,period=0)
+        oracle = Oracle(f)
+        f = f.step(0,'draw',f.cap)
+        oracle.step(0,'draw',f.cap)
+        f = f.step(f.term,'repay',120_000_000)
+        fees = oracle.step(f.term,'repay',120_000_000)
+        self.assertEqual((f.p,f.fees,fees,oracle.provider_out,oracle.reserve),(0,0,0,120_000_000,0))
+================ END FILE: tests/test_combined_lifecycle.py ================
+
+================ BEGIN FILE: tests/test_exhaustive_state_machine.py ================
+Git blob: 4f95b09804e4d5c25c654321fad351d56d2fdaf2; original byte count: 6612
+
+"""Bounded reachability check of a ledger/state abstraction, not a proof of Rhai.
+
+All actions in the declared finite alphabet are explored through depth five.
+Rejected operations return no successor. Fees use real v0.3 split arithmetic,
+checked independently against an unbounded cumulative numerator.
+"""
+from dataclasses import dataclass, replace
+from collections import Counter
+import unittest
+from test_v03_precision_servicing import split, FULL, DEN, US, YEAR
+
+TERM = YEAR * US
+TIMES = (0, TERM//4, TERM//2, 3*TERM//4, TERM, TERM+US)
+
+@dataclass(frozen=True)
+class State:
+    phase: str = 'unfunded'
+    t: int = 0
+    seq: int = 0
+    p: int = 0
+    reserve: int = 0
+    fees: int = 0
+    paid: int = 0
+    hi: int = 0
+    lo: int = 0
+    due: int = 0
+    gross_num: int = 0  # independent exact numerator, before maturity rounding
+
+@dataclass(frozen=True)
+class Action:
+    op: str
+    t: int
+    n: int = 0
+    consent: str = 'valid'  # abstract genuine, stale, expired, or wrong author
+
+
+def transition(s, a, cap, cr, br, period):
+    if s.phase == 'closed' or a.t < s.t:
+        return None
+    t = min(a.t, TERM)
+    incoming = provider = borrower = 0
+    if s.phase == 'unfunded':
+        if a.op != 'activate' or a.n != cap or a.consent != 'valid' or t == TERM:
+            return None
+        incoming = cap
+        x = replace(s, phase='active', reserve=cap)
+    else:
+        if a.op == 'activate':
+            return None
+        x = s
+        if x.phase == 'active':
+            rate = cap*cr + x.p*(br-cr)
+            cursor = x.t
+            def charge(x, dt):
+                q,h,l = split(rate,dt,x.hi,x.lo)
+                return replace(x,fees=x.fees+q,hi=h,lo=l,
+                               gross_num=x.gross_num+rate*dt)
+            boundary = t//period*period if period else 0
+            if boundary > cursor:
+                x = charge(x,boundary-cursor)
+                x = replace(x,due=x.fees+x.paid)
+                assert x.due == x.gross_num//FULL
+                cursor = boundary
+            x = charge(x,t-cursor)
+            if t == TERM:
+                provider = x.reserve
+                x = replace(x,phase='overdue',reserve=0,
+                            fees=x.fees+int(bool(x.hi or x.lo)),hi=0,lo=0)
+        if a.op == 'draw':
+            if x.phase != 'active' or a.consent != 'valid' or x.paid < x.due or not 0 < a.n <= x.reserve:
+                return None
+            borrower = a.n
+            x = replace(x,p=x.p+a.n,reserve=x.reserve-a.n)
+        elif a.op == 'repay':
+            if a.n <= 0:
+                return None
+            incoming = a.n
+            fee = min(a.n,x.fees)
+            principal = min(a.n-fee,x.p)
+            borrower = a.n-fee-principal
+            provider += fee + (principal if x.phase == 'overdue' else 0)
+            x = replace(x,p=x.p-principal,fees=x.fees-fee,paid=x.paid+fee,
+                        reserve=x.reserve+(principal if x.phase == 'active' else 0))
+        elif a.op == 'checkpoint':
+            if a.n or t <= min(s.t,TERM):
+                return None
+        else:
+            return None
+    if x.phase == 'overdue' and x.p+x.fees == 0:
+        x = replace(x,phase='closed')
+    x = replace(x,t=a.t,seq=s.seq+1)
+    # Safety properties on every accepted edge, including overpayment and maturity.
+    assert s.reserve+incoming == x.reserve+provider+borrower
+    assert min(provider,borrower,x.reserve,x.p,x.fees,x.paid) >= 0
+    assert x.p <= cap and x.reserve <= cap
+    assert x.paid >= s.paid and x.due >= s.due and x.due <= x.paid+x.fees
+    assert x.paid+x.fees <= (cap*br+9999)//10000
+    assert 0 <= x.hi < DEN and 0 <= x.lo < US
+    assert x.seq == s.seq+1 and x.t >= s.t
+    if x.phase == 'active':
+        assert x.reserve+x.p == cap and x.t < TERM
+        assert (x.paid+x.fees)*FULL+x.hi*US+x.lo == x.gross_num
+    else:
+        assert x.reserve == x.hi == x.lo == 0 and x.t >= TERM
+        assert x.paid+x.fees == (x.gross_num+FULL-1)//FULL
+    if x.phase == 'closed':
+        assert x.p == x.fees == 0
+    if a.op == 'draw':
+        assert a.consent == 'valid' and a.t < TERM and borrower == a.n
+    return x
+
+
+def explore(cap,cr,br,period,depth=5):
+    actions = [Action('checkpoint',t,n) for t in TIMES for n in (0,1)]
+    actions += [Action(op,t,n) for t in TIMES for op in ('activate','draw','repay')
+                for n in range(cap+(cap*br+9999)//10000+2)]
+    actions += [Action(op,t,n,c) for t in TIMES for op,n in [('activate',cap),('draw',1)]
+                for c in ('stale','expired','wrong-author')]
+    seen = {State()}
+    layer = seen.copy()
+    counts = Counter()
+    for _ in range(depth):
+        nxt = set()
+        for s in layer:
+            for a in actions:
+                x = transition(s,a,cap,cr,br,period)
+                if x is None:
+                    counts['rejected'] += 1
+                else:
+                    counts['accepted'] += 1
+                    counts['phase:'+x.phase] += 1
+                    if x not in seen:
+                        nxt.add(x)
+        seen.update(nxt)
+        layer = nxt
+    counts['states'] = len(seen)
+    return counts
+
+
+class ExhaustiveStateMachine(unittest.TestCase):
+    def test_bounded_reachability(self):
+        total=Counter()
+        for cap,cr,br,period in [(1,0,0,0),(3,100,600,0),
+                                 (6,1000,2000,TERM//2),(10,2000,2000,TERM//4)]:
+            total.update(explore(cap,cr,br,period))
+        self.assertGreater(total['phase:overdue'],0)
+        self.assertGreater(total['phase:closed'],0)
+        print('finite reachability:',dict(sorted(total.items())))
+
+    def test_bad_consent_and_terminal_closure(self):
+        s=transition(State(),Action('activate',0,10),10,0,0,0)
+        for c in ('stale','expired','wrong-author'):
+            self.assertIsNone(transition(s,Action('draw',0,1,c),10,0,0,0))
+        closed=transition(s,Action('checkpoint',TERM),10,0,0,0)
+        self.assertEqual(closed.phase,'closed')
+        for op in ('activate','draw','repay','checkpoint'):
+            self.assertIsNone(transition(closed,Action(op,TERM+US,1),10,0,0,0))
+
+    def test_overdue_no_new_accrual(self):
+        s=transition(State(),Action('activate',0,10),10,2000,2000,0)
+        s=transition(s,Action('draw',0,10),10,2000,2000,0)
+        s=transition(s,Action('checkpoint',TERM),10,2000,2000,0)
+        self.assertEqual((s.phase,s.fees),('overdue',2))
+        x=transition(s,Action('repay',TERM+US,1),10,2000,2000,0)
+        self.assertEqual((x.p,x.fees,x.gross_num),(10,1,s.gross_num))
+        self.assertIsNone(transition(x,Action('checkpoint',TERM+2*US),10,2000,2000,0))
+================ END FILE: tests/test_exhaustive_state_machine.py ================
+
+================ BEGIN FILE: tests/test_export_audit.py ================
+Git blob: b43a02c07520b7ac31d7c5e46b71744790b510e9; original byte count: 3801
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from test_v03_preflight import key, terms
+from facility_preflight import build, compare
+from facility_audit import audit, expected_template, load, msgpack_string, normal_agreement
+
+
+class ExportAudit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        (self.d / 'agreements').mkdir()
+        self.example = {'roles': [{'ct_role_id': r} for r in ('provider_spender', 'borrower_spender', 'borrower_withdrawer')], 'tags': [], 'permissions': {'Default': None}}
+        (self.d / 'agreements/example_agreement_rules.json').write_text(json.dumps(self.example))
+        (self.d / 'other_options.json').write_text(json.dumps(dict(one_time_run=False, aggregate_execution=True, permissions={'Default': None}, tags=[])))
+        (self.d / 'execution_code.rhai').write_bytes(b'return #{};\n')
+        for name in ('agreement_definition_input', 'runtime_input_signature', 'output_signature'):
+            (self.d / (name + '.json')).write_text('{"type":"object"}')
+        self.t = terms()
+        self.ct_id, self.sa_id = key(41, 4), key(41, 5)
+        self.sa = normal_agreement(build(self.t, self.ct_id, self.example))
+        self.sa.update(id=self.sa_id, fulfilled=False)
+        self.ct = expected_template(self.ct_id, self.d)
+
+    def verify(self):
+        audit(self.t, self.ct_id, self.sa_id, self.sa, self.ct, self.d)
+
+    def test_canonical_engine_export(self):
+        self.verify()
+
+    def test_old_enum_representation(self):
+        self.sa['permissions'] = {'Default': None}
+        self.sa['input_rules'][-1]['instruction'] = {'ExecutorProvided': None}
+        self.ct['execution_engine'] = {'Rhai': None}
+        self.verify()
+
+    def test_mutated_template_code(self):
+        self.ct['execution_code'][-1] ^= 1
+        with self.assertRaisesRegex(ValueError, 'execution_code'): self.verify()
+
+    def test_mutated_template_option(self):
+        self.ct['aggregate_execution'] = False
+        with self.assertRaisesRegex(ValueError, 'aggregate_execution'): self.verify()
+
+    def test_bool_not_integer(self):
+        self.ct['aggregate_execution'] = 1
+        with self.assertRaisesRegex(ValueError, 'aggregate_execution'): self.verify()
+
+    def test_float_not_integer(self):
+        self.sa['input_rules'][3]['instruction']['Fixed']['capacity_minor'] = 10000000.0
+        with self.assertRaisesRegex(ValueError, 'input_rules'): self.verify()
+
+    def test_wrong_agreement_identity(self):
+        self.sa['id'] = key(41, 7)
+        with self.assertRaisesRegex(ValueError, 'id'): self.verify()
+
+    def test_fulfilled_agreement(self):
+        self.sa['fulfilled'] = True
+        with self.assertRaisesRegex(ValueError, 'fulfilled'): self.verify()
+
+    def test_duplicate_json_key(self):
+        p = self.d / 'bad.json'; p.write_text('{"a":1,"a":2}')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'): load(p)
+
+    def test_nonfinite(self):
+        p = self.d / 'bad.json'; p.write_text('{"a":NaN}')
+        with self.assertRaisesRegex(ValueError, 'non-JSON number'): load(p)
+
+    def test_msgpack_string_boundaries(self):
+        for n, prefix in [(0,[0xa0]),(31,[0xbf]),(32,[0xd9,32]),(255,[0xd9,255]),(256,[0xda,1,0]),(65536,[0xdb,0,1,0,0])]:
+            self.assertEqual(msgpack_string('x'*n),prefix+[120]*n)
+        self.assertEqual(msgpack_string('é'),[0xa2,0xc3,0xa9])
+
+    def test_existing_preflight_comparison(self):
+        expected = build(self.t, self.ct_id, self.example)
+        compare(expected, self.sa)
+        self.sa['input_rules'][3]['instruction']['Fixed']['capacity_minor'] = 10000000.0
+        with self.assertRaises(ValueError): compare(expected, self.sa)
+================ END FILE: tests/test_export_audit.py ================
+
+================ BEGIN FILE: tests/test_reference.py ================
+Git blob: daf63025b688ca642c1c50451ca786f923b88b1b; original byte count: 4576
+
+import unittest
+import random
+from fractions import Fraction
+from reference_model import Facility, YEAR, DEN
+
+class FacilityTests(unittest.TestCase):
+    def test_unused(self):
+        f=Facility(); self.assertEqual(f.step(YEAR),(10_000_000,0)); self.assertEqual(f.fees,100_000)
+        f.step(YEAR,'repay',100_000); self.assertEqual(f.status,'closed')
+    def test_full_draw(self):
+        f=Facility(); f.step(0,'draw',f.cap); f.step(YEAR); self.assertEqual(f.fees,600_000)
+    def test_partial(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(YEAR); self.assertEqual(f.fees,300_000)
+    def test_revolve(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(0,'repay',2_000_000); self.assertEqual(f.reserve,8_000_000); f.step(0,'draw',8_000_000); self.assertEqual(f.principal,f.cap)
+    def test_fee_priority(self):
+        f=Facility(); f.step(0,'draw',4_000_000); f.step(YEAR//2); self.assertEqual(f.fees,150_000); f.step(YEAR//2,'repay',1_150_000); self.assertEqual((f.principal,f.reserve,f.fees),(3_000_000,7_000_000,0))
+    def test_maturity_and_late_payment(self):
+        f=Facility(); f.step(0,'draw',4_000_000); self.assertEqual(f.step(YEAR),(6_000_000,0)); self.assertEqual(f.status,'overdue'); f.step(YEAR+86400,'repay',4_300_000); self.assertEqual(f.status,'closed')
+    def test_reject_overdraw(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,0,'draw',f.cap+1); self.assertEqual(f.reserve,f.cap)
+    def test_refund_overpayment(self):
+        f=Facility(); self.assertEqual(f.step(0,'repay',1),(0,1)); self.assertEqual(f.reserve,f.cap)
+    def test_active_overpayment(self):
+        f=Facility(); f.step(0,'draw',100); self.assertEqual(f.step(0,'repay',130),(0,30)); self.assertEqual(f.principal,0); self.assertEqual(f.reserve,f.cap)
+    def test_maturity_refund_and_release(self):
+        f=Facility(); f.step(0,'draw',4_000_000); self.assertEqual(f.step(YEAR,'repay',4_400_000),(10_300_000,100_000)); self.assertEqual(f.status,'closed')
+    def test_overdue_refund(self):
+        f=Facility(); f.step(0,'draw',f.cap); f.step(YEAR); self.assertEqual(f.step(YEAR+1,'repay',10_600_001),(10_600_000,1)); self.assertEqual(f.status,'closed')
+    def test_late_time_regression(self):
+        f=Facility(); f.step(YEAR+10); self.assertRaises(AssertionError,f.step,YEAR+9,'repay',100_000)
+    def test_closed_is_terminal(self):
+        f=Facility(cr=0,br=0); f.step(YEAR); self.assertRaises(AssertionError,f.step,YEAR,'checkpoint')
+    def test_lifetime_fee_cap(self):
+        f=Facility(cap=100_000_000,reserve=100_000_000,cr=2000,br=2000); f.step(YEAR//2); f.step(YEAR//2,'repay',10_000_000); f.step(YEAR); self.assertEqual(f.fees+f.fees_paid_total,20_000_000)
+    def test_max_repayment_bound(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,0,'repay',120_000_001); self.assertEqual(f.reserve,f.cap)
+    def test_rounding_then_refund(self):
+        f=Facility(cap=1,reserve=1,term=1); self.assertEqual(f.step(1,'repay',2),(2,1)); self.assertEqual(f.status,'closed')
+    def test_reject_maturity_draw(self):
+        f=Facility(); self.assertRaises(AssertionError,f.step,YEAR,'draw',1); self.assertEqual(f.status,'active')
+    def test_checkpoint_frequency(self):
+        a=Facility(); b=Facility(); a.step(0,'draw',1234567); b.step(0,'draw',1234567)
+        for t in range(1,YEAR,123456): a.step(t)
+        a.step(YEAR); b.step(YEAR); self.assertEqual(a.fees,b.fees)
+    def test_rounding_and_max(self):
+        f=Facility(cap=1,reserve=1,term=1); f.step(1); self.assertEqual(f.fees,1)
+        f=Facility(cap=100_000_000,reserve=100_000_000,cr=2000,br=2000); f.step(YEAR); self.assertEqual(f.fees,20_000_000)
+    def test_randomised_conservation_and_exact_accrual(self):
+        rng=random.Random(27)
+        for _ in range(100):
+            f=Facility(); due=Fraction(0); last=0
+            for t in sorted(rng.randrange(YEAR) for _ in range(40)):
+                due+=Fraction(((f.cap-f.principal)*f.cr+f.principal*f.br)*(t-last),DEN)
+                f.step(t); self.assertEqual(Fraction(f.fees)+Fraction(f.remainder,DEN),due)
+                if f.reserve and rng.randrange(2): f.step(t,'draw',rng.randint(1,f.reserve))
+                elif f.principal:
+                    pay=rng.randint(1,f.principal+f.fees); f.step(t,'repay',pay); due-=min(pay,int(due))
+                last=t
+            due+=Fraction(((f.cap-f.principal)*f.cr+f.principal*f.br)*(YEAR-last),DEN)
+            f.step(YEAR); self.assertEqual(f.fees,-(-due.numerator//due.denominator))
+
+if __name__=='__main__': unittest.main()
+================ END FILE: tests/test_reference.py ================
+
+================ BEGIN FILE: tests/test_v03_precision_servicing.py ================
+Git blob: dc89f90026a48e556655ce12e98e1f38f5f72f0c; original byte count: 4918
+
+"""Independent v0.3 arithmetic and fee-servicing oracle; not a Rhai runtime test."""
+import random
+import unittest
+from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+
+US = 1_000_000
+YEAR = 31_536_000
+DEN = YEAR * 10_000
+FULL = DEN * US
+MAX_I64 = (1 << 63) - 1
+
+
+def elapsed_us(start, now, term):
+    delta = datetime.fromisoformat(now) - datetime.fromisoformat(start)
+    assert delta >= timedelta(0)
+    return min(term * US, (delta.days * 86400 + delta.seconds) * US + delta.microseconds)
+
+
+def split(rate, dt, high_rem, low_rem):
+    assert 0 <= rate <= 200_000_000_000 and 0 <= dt <= YEAR * US
+    low = rate * (dt % US) + low_rem
+    high = rate * (dt // US) + high_rem + low // US
+    assert 0 <= low <= MAX_I64 and 0 <= high <= MAX_I64
+    return high // DEN, high % DEN, low % US
+
+
+@dataclass(frozen=True)
+class Facility:
+    cap: int = 10_000_000
+    cr: int = 100
+    br: int = 600
+    period: int = 30 * 86400 * US
+    term: int = YEAR * US
+    t: int = 0
+    p: int = 0
+    fees: int = 0
+    paid: int = 0
+    hi: int = 0
+    lo: int = 0
+    boundary: int = 0
+    due: int = 0
+
+    def step(self, t, op='checkpoint', n=0):
+        assert self.t <= t <= self.term
+        x = self
+        rate = (x.cap-x.p)*x.cr+x.p*x.br
+        def accrue(x, to):
+            q,h,l = split(rate,to-x.t,x.hi,x.lo)
+            return replace(x,t=to,fees=x.fees+q,hi=h,lo=l)
+        if x.period:
+            b=t//x.period*x.period
+            if b>x.t:
+                x=accrue(x,b)
+                x=replace(x,boundary=b,due=x.fees+x.paid)
+        x=accrue(x,t)
+        if t==x.term and (x.hi or x.lo):
+            x=replace(x,fees=x.fees+1,hi=0,lo=0)
+        if op=='draw':
+            assert t<x.term and x.paid>=x.due and 0<n<=x.cap-x.p
+            x=replace(x,p=x.p+n)
+        elif op=='repay':
+            assert n>0
+            f=min(n,x.fees)
+            x=replace(x,fees=x.fees-f,paid=x.paid+f,p=x.p-min(n-f,x.p))
+        else:
+            assert op=='checkpoint' and t>self.t
+        assert x.due<=x.fees+x.paid<=(x.cap*x.br+9999)//10000
+        return x
+
+
+class Precision(unittest.TestCase):
+    def test_canonical_offsets_and_fraction_rollover(self):
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00.900000Z','2027-01-01T01:00:01.100000+01:00',1),200000)
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00Z','2027-01-01T00:00:00.000001Z',1),1)
+        self.assertEqual(elapsed_us('2027-01-01T00:00:00Z','2027-01-01T00:00:01.000001Z',1),US)
+    def test_max_bound(self):
+        self.assertEqual(split(200_000_000_000,YEAR*US,DEN-1,US-1),(20_000_000,DEN-1,US-1))
+    def test_split_matches_big_integer_oracle(self):
+        rng=random.Random(404)
+        for _ in range(20000):
+            rate=rng.randrange(200_000_000_001); dt=rng.randrange(YEAR*US+1)
+            h=rng.randrange(DEN); l=rng.randrange(US)
+            q,rem=divmod(rate*dt+h*US+l,FULL)
+            self.assertEqual(split(rate,dt,h,l),(q,rem//US,rem%US))
+    def test_subsecond_cycle_is_charged(self):
+        f=Facility(period=0).step(100,'draw',10_000_000).step(900000,'repay',10_000_000)
+        actual=(f.fees+f.paid)*FULL+f.hi*US+f.lo
+        self.assertEqual(actual,10_000_000*100*100+10_000_000*600*899900)
+    def test_partition_independence(self):
+        f=Facility(period=0); g=f.step(YEAR*US)
+        for t in [1,US-1,US+1,123456789,YEAR*US]: f=f.step(t)
+        self.assertEqual((f.fees,f.hi,f.lo),(g.fees,g.hi,g.lo))
+
+
+class Servicing(unittest.TestCase):
+    def test_arrears_suspend_and_repayment_cures(self):
+        f=Facility(); t=f.period
+        with self.assertRaises(AssertionError): f.step(t,'draw',1)
+        f=f.step(t); self.assertGreater(f.due,0)
+        f=f.step(t,'repay',f.due-1)
+        with self.assertRaises(AssertionError): f.step(t,'draw',1)
+        f=f.step(t,'repay',1).step(t,'draw',1); self.assertEqual(f.p,1)
+    def test_many_missed_periods_same_as_checkpoints(self):
+        f=Facility(); t=5*f.period+123456
+        a=f.step(t); b=f
+        for k in range(1,6): b=b.step(k*f.period)
+        b=b.step(t); self.assertEqual(a,b)
+    def test_prepayment_counts_toward_due(self):
+        f=Facility(); t=f.period
+        f=f.step(t-1); f=f.step(t-1,'repay',f.fees)
+        f=f.step(t); self.assertLessEqual(f.due-f.paid,1)
+    def test_disabled_servicing(self):
+        f=Facility(period=0).step(30*86400*US,'draw',1)
+        self.assertEqual(f.due,0); self.assertGreater(f.fees,0)
+    def test_late_activation_no_retroactive_charges(self):
+        f=Facility(t=40*86400*US); f=f.step(60*86400*US)
+        self.assertEqual(f.due,10_000_000*100*20//(365*10000))
+    def test_noop_checkpoint_refused(self):
+        with self.assertRaises(AssertionError): Facility().step(0)
+    def test_maturity_rounds_once(self):
+        f=Facility(cap=1,term=1,period=0).step(1)
+        self.assertEqual((f.fees,f.hi,f.lo),(1,0,0))
+
+
+if __name__ == '__main__': unittest.main()
+================ END FILE: tests/test_v03_precision_servicing.py ================
+
+================ BEGIN FILE: tests/test_v03_preflight.py ================
+Git blob: 6c5da3ba9b2d7654d0889717b031291a97463e2c; original byte count: 2057
+
+import base64
+import copy
+import sys
+from pathlib import Path
+import unittest
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from facility_preflight import build, compare, validate_terms
+
+
+def key(kind,seed):
+    return 'u'+base64.urlsafe_b64encode(bytes([132,kind,36])+bytes([seed])*36).decode()
+
+
+def terms():
+    return dict(provider=key(32,1),borrower=key(32,2),executor=key(32,3),capacity_minor=10000000,
+                commitment_bps=100,borrowing_bps=600,start_timestamp='2027-01-01T00:00:00Z',
+                duration_seconds=31536000,service_period_seconds=2592000)
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        example={'roles':[{'ct_role_id':r} for r in ['provider_spender','borrower_spender','borrower_withdrawer']], 'tags':[], 'permissions':{'Default':None}}
+        self.expected=build(terms(),key(41,4),example)
+    def test_correct(self):
+        compare(self.expected,dict(self.expected,id=key(41,5)))
+    def test_wrong_rule(self):
+        x=copy.deepcopy(self.expected); x['input_rules'][4]['instruction']={'ExecutorProvided':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_wrong_executor(self):
+        x=copy.deepcopy(self.expected); x['executor_rules']={'Any':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_wrong_template(self):
+        x=copy.deepcopy(self.expected); x['code_template_id']=key(41,6)
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_any_role(self):
+        x=copy.deepcopy(self.expected); x['roles'][0]['qualification']={'Any':None}
+        with self.assertRaises(ValueError): compare(self.expected,x)
+    def test_bad_terms(self):
+        for change in [dict(capacity_minor=True),dict(borrowing_bps=99),dict(service_period_seconds=1),dict(service_period_seconds=31536001),dict(provider=key(41,1)),dict(start_timestamp='2027-02-30T00:00:00Z')]:
+            with self.subTest(change=change),self.assertRaises(ValueError): validate_terms(dict(terms(),**change))
+================ END FILE: tests/test_v03_preflight.py ================
