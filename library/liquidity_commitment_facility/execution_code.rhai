@@ -1,4 +1,4 @@
-/// Subject: Fully funded revolving liquidity facility, base unit 0, v0.2.0.
+/// Subject: Fully funded revolving liquidity facility, base unit 0, v0.3.0.
 /// Inputs: fixed terms; predecessor (GetPreviousExecution); provider and borrower
 /// balance spends; borrower commands (consumed ParkedData); executor operation.
 /// Summary: Reserve the entire commitment; accrue simple ACT/365 charges on
@@ -65,7 +65,7 @@ fn same_terms(a, b) {
     a.executor == b.executor && a.capacity_minor == b.capacity_minor &&
     a.duration_seconds == b.duration_seconds &&
     a.commitment_bps == b.commitment_bps && a.borrowing_bps == b.borrowing_bps &&
-    a.start_timestamp == b.start_timestamp
+    a.start_timestamp == b.start_timestamp && a.service_period_seconds == b.service_period_seconds
 }
 fn bounded_int(n, lo, hi) { type_of(n) == "i64" && n >= lo && n <= hi }
 fn command(entry, borrower, now, seq, op, terms) {
@@ -91,6 +91,40 @@ fn elapsed(start, now, term) {
     low
 }
 
+// The v1.0.3 host normalizes RFC3339 to UTC with zero, three, or six
+// fraction digits. Do not use lexical timestamp ordering or floating point.
+fn fraction_us(c) {
+    check(c.len >= 20 && c.len <= 27 && c[c.len-1] == 'Z' &&
+        c[4] == '-' && c[7] == '-' && c[10] == 'T' &&
+        c[13] == ':' && c[16] == ':', "unsupported canonical timestamp");
+    if c.len == 20 { return 0; }
+    check(c.len >= 22 && c[19] == '.', "bad timestamp fraction");
+    let n = 0;
+    for i in 20..(c.len-1) {
+        check("0123456789".contains(c[i]), "bad timestamp digit");
+        n = n * 10 + parse_int(c[i].to_string());
+    }
+    for i in (c.len-21)..6 { n *= 10; }
+    n
+}
+fn elapsed_us(start, now, term) {
+    let whole = elapsed(start, now, term);
+    let delta = fraction_us(now) - fraction_us(start);
+    if delta < 0 { delta += 1000000; }
+    if whole == term { return term * 1000000; }
+    whole * 1000000 + delta
+}
+// Store the fractional numerator in two limbs, each safe in JSON and JS.
+// Never multiply a full-year microsecond interval by the weighted rate.
+fn accrue(s, rate, dt_us, den) {
+    check(dt_us >= 0 && dt_us <= 31536000000000, "invalid accrual interval");
+    let low = rate * (dt_us % 1000000) + s.remainder_us;
+    let high = rate * (dt_us / 1000000) + s.remainder + low / 1000000;
+    s.fees += high / den;
+    s.remainder = high % den;
+    s.remainder_us = low % 1000000;
+    s
+}
 check(type_of(1) == "i64", "facility requires 64-bit Rhai integers");
 let DEN = 315360000000; // 365*86400*10000
 let terms = inputs.terms.data;
@@ -103,8 +137,13 @@ check(type_of(term) == "i64" && term > 0 && term <= 31536000, "invalid duration"
 check(type_of(cr) == "i64" && type_of(br) == "i64" && cr >= 0 && br >= cr && br <= 2000, "invalid rates");
 check(terms.provider != terms.borrower, "distinct parties required");
 check(executor_pub_key == terms.executor, "wrong executor");
-let now = executed_timestamp;
-let t = elapsed(terms.start_timestamp, now, term);
+let service = terms.service_period_seconds;
+check(bounded_int(service, 0, term) && (service == 0 || service >= 60), "invalid servicing period");
+let now = seconds_before(executed_timestamp, "0");
+let start = seconds_before(terms.start_timestamp, "0");
+let t = elapsed_us(start, now, term);
+let maturity = term * 1000000;
+let service_us = service * 1000000;
 let op = inputs.operation.data;
 let provider = parked(consumed_inputs.provider_spender_allocations, terms.provider);
 let payment = parked(consumed_inputs.borrower_spender_allocations, terms.borrower);
@@ -113,26 +152,30 @@ check(type_of(commands) == "array" && commands.len <= 1, "invalid command batch"
 check(type_of(inputs.previous_execution) == "map" && inputs.previous_execution.contains("data"), "previous execution input required");
 let prev = inputs.previous_execution.data;
 let max_fees = (cap * br + 9999) / 10000;
-let s = #{state_version: 2, agreement: ea_id, terms: terms, seq: 0, principal: 0, reserve: 0, fees: 0, fees_paid_total: 0, remainder: 0, last_elapsed: 0, last_timestamp: now, status: "unfunded"};
+let s = #{state_version: 3, agreement: ea_id, terms: terms, seq: 0, principal: 0, reserve: 0, fees: 0, fees_paid_total: 0, remainder: 0, remainder_us: 0, last_elapsed_us: 0, service_due_total: 0, service_boundary_us: 0, last_timestamp: now, status: "unfunded"};
 let old_source = ();
 if prev != () {
     check(type_of(prev) == "map" && prev.contains("output") && type_of(prev.id) == "string", "invalid predecessor");
     s = prev.output.carryover;
-    check(type_of(s) == "map" && s.state_version == 2 && s.agreement == ea_id && same_terms(s.terms, terms), "incompatible predecessor or terms");
+    check(type_of(s) == "map" && s.state_version == 3 && s.agreement == ea_id && same_terms(s.terms, terms), "incompatible predecessor or terms");
     old_source = prev.id;
     let lock = prev.output.locked ?? #{};
     check(lock.len <= 1 && (lock.len == 0 || lock.contains("0")), "bad prior lock");
     check(minor(lock["0"] ?? "0") == s.reserve, "prior lock mismatch");
     check(!is_before(now, s.last_timestamp), "time regression");
-    check(t >= s.last_elapsed, "elapsed regression");
+    check(t >= s.last_elapsed_us, "elapsed regression");
     check(s.status != "closed", "facility closed");
     check(bounded_int(s.seq, 1, 2147483646) && bounded_int(s.principal, 0, cap) &&
         bounded_int(s.reserve, 0, cap) && bounded_int(s.fees, 0, max_fees) &&
         bounded_int(s.fees_paid_total, 0, max_fees) && s.fees + s.fees_paid_total <= max_fees &&
-        bounded_int(s.remainder, 0, DEN - 1) && bounded_int(s.last_elapsed, 0, term), "bad prior state");
-    check(s.last_elapsed == elapsed(terms.start_timestamp, s.last_timestamp, term), "prior elapsed mismatch");
-    if s.status == "active" { check(s.reserve + s.principal == cap, "prior reserve invariant"); }
-    else { check(s.status == "overdue" && s.reserve == 0 && s.last_elapsed == term && s.remainder == 0 && s.principal + s.fees > 0, "bad prior status"); }
+        bounded_int(s.remainder, 0, DEN - 1) && bounded_int(s.remainder_us, 0, 999999) &&
+        bounded_int(s.last_elapsed_us, 0, maturity) && bounded_int(s.service_due_total, 0, s.fees + s.fees_paid_total) &&
+        bounded_int(s.service_boundary_us, 0, s.last_elapsed_us), "bad prior state");
+    check((service_us == 0 && s.service_boundary_us == 0 && s.service_due_total == 0) ||
+        (service_us > 0 && s.service_boundary_us % service_us == 0), "invalid servicing state");
+    check(s.last_elapsed_us == elapsed_us(start, seconds_before(s.last_timestamp, "0"), term), "prior elapsed mismatch");
+    if s.status == "active" { check(s.reserve + s.principal == cap && s.last_elapsed_us < maturity, "prior reserve invariant"); }
+    else { check(s.status == "overdue" && s.reserve == 0 && s.last_elapsed_us == maturity && s.remainder == 0 && s.remainder_us == 0 && s.principal + s.fees > 0, "bad prior status"); }
 }
 let old_reserve = s.reserve;
 let to_provider = 0;
@@ -144,7 +187,7 @@ let release = 0;
 let refund = 0;
 
 if s.status == "unfunded" {
-    check(op == "activate" && t < term, "activation required before maturity");
+    check(op == "activate" && t < maturity, "activation required before maturity");
     check(provider.total == cap && payment.total == 0, "exact provider funding required");
     check(commands.len == 1, "borrower activation consent required");
     let cmd = command(commands[0], terms.borrower, now, 0, "activate", terms);
@@ -155,12 +198,23 @@ if s.status == "unfunded" {
     check(provider.total == 0, "no further provider funding");
     // Bound: cap<=1e8, rate<=2000, dt<=31536000; numerator <=6.3072e18 + DEN.
     if s.status == "active" {
-        let dt = t - s.last_elapsed;
-        let numerator = ((cap - s.principal) * cr + s.principal * br) * dt + s.remainder;
-        s.fees += numerator / DEN;
-        s.remainder = numerator % DEN;
-        if t == term {
-            if s.remainder > 0 { s.fees += 1; s.remainder = 0; }
+        let cursor = s.last_elapsed_us;
+        let rate = (cap - s.principal) * cr + s.principal * br;
+        // Snapshot cumulative whole-cent fees at the latest completed fixed
+        // service period. No loops over missed periods; prior principal was
+        // constant throughout this interval. Payments already made count.
+        if service_us > 0 {
+            let boundary = (t / service_us) * service_us;
+            if boundary > cursor {
+                s = accrue(s, rate, boundary - cursor, DEN);
+                s.service_boundary_us = boundary;
+                s.service_due_total = s.fees + s.fees_paid_total;
+                cursor = boundary;
+            }
+        }
+        s = accrue(s, rate, t - cursor, DEN);
+        if t == maturity {
+            if s.remainder > 0 || s.remainder_us > 0 { s.fees += 1; s.remainder = 0; s.remainder_us = 0; }
             release = s.reserve;
             to_provider += release;
             s.reserve = 0;
@@ -168,8 +222,9 @@ if s.status == "unfunded" {
         }
     }
     if op == "draw" {
-        check(s.status == "active" && t < term, "draw unavailable at maturity");
+        check(s.status == "active" && t < maturity, "draw unavailable at maturity");
         check(payment.total == 0 && commands.len == 1, "one borrower draw consent required");
+        check(s.fees_paid_total >= s.service_due_total, "fee servicing arrears: draw suspended");
         let cmd = command(commands[0], terms.borrower, now, s.seq, "draw", terms);
         draw = cmd.amount_minor;
         check(type_of(draw) == "i64" && draw > 0 && draw <= s.reserve, "draw exceeds available liquidity");
@@ -192,16 +247,17 @@ if s.status == "unfunded" {
         else { to_provider += principal_paid; }
     } else if op == "checkpoint" {
         check(commands.len == 0 && payment.total == 0, "checkpoint cannot consume funds or requests");
+        check(t > s.last_elapsed_us, "checkpoint must advance contractual time");
     } else { throw "unsupported operation"; }
 }
 if s.status == "overdue" && s.principal == 0 && s.fees == 0 { s.status = "closed"; }
-s.last_elapsed = t;
+s.last_elapsed_us = t;
 s.last_timestamp = now;
 check(s.seq < 2147483647, "sequence exhausted");
 s.seq += 1;
 if s.status == "active" { check(s.reserve + s.principal == cap, "reserve invariant"); }
 else { check(s.reserve == 0, "mature facility cannot retain reserve"); }
-check(s.fees + s.fees_paid_total <= max_fees && s.principal >= 0 && s.principal <= cap && s.remainder >= 0 && s.remainder < DEN, "post-state bounds");
+check(s.fees + s.fees_paid_total <= max_fees && s.principal >= 0 && s.principal <= cap && s.remainder >= 0 && s.remainder < DEN && s.remainder_us >= 0 && s.remainder_us < 1000000 && s.service_due_total <= s.fees + s.fees_paid_total, "post-state bounds");
 check(old_reserve + provider.total + payment.total == s.reserve + to_provider + to_borrower, "conservation failure");
 let sources = provider.sources;
 for source in payment.sources { check(!sources.contains(source), "duplicate spend source"); sources.push(source); }
@@ -214,9 +270,13 @@ if allocations.len == 0 && provider.total + payment.total > 0 {
 }
 let out = #{unyt_allocation: allocations, carryover: s, computed_values: #{
     status: s.status, sequence: s.seq, principal_minor: s.principal,
-    available_minor: s.reserve, fees_due_minor: s.fees, fee_remainder: s.remainder,
+    available_minor: s.reserve, fees_due_minor: s.fees, fee_remainder: s.remainder, fee_remainder_us: s.remainder_us,
+    service_due_total_minor: s.service_due_total,
+    service_arrears_minor: if s.service_due_total > s.fees_paid_total { s.service_due_total - s.fees_paid_total } else { 0 },
+    service_boundary_us: s.service_boundary_us,
     drawn_minor: draw, fees_paid_minor: fees_paid, principal_paid_minor: principal_paid,
-    released_minor: release, refunded_minor: refund, fees_paid_total_minor: s.fees_paid_total, elapsed_seconds: t
+    released_minor: release, refunded_minor: refund, fees_paid_total_minor: s.fees_paid_total, elapsed_seconds: t / 1000000, elapsed_microseconds: t,
+    drawable_minor: if s.status == "active" && s.fees_paid_total >= s.service_due_total { s.reserve } else { 0 }
 }};
 if s.reserve > 0 { out.locked = unitmap(s.reserve); }
 return #{output: out};

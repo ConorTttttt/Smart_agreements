@@ -73,6 +73,11 @@
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 31536000
+                  },
+                  "service_period_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 31536000
                   }
                 },
                 "required": [
@@ -83,7 +88,8 @@
                   "commitment_bps",
                   "borrowing_bps",
                   "start_timestamp",
-                  "duration_seconds"
+                  "duration_seconds",
+                  "service_period_seconds"
                 ],
                 "additionalProperties": false
               }
@@ -216,6 +222,11 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 31536000
+            },
+            "service_period_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 31536000
             }
           },
           "required": [
@@ -226,7 +237,8 @@
             "commitment_bps",
             "borrowing_bps",
             "start_timestamp",
-            "duration_seconds"
+            "duration_seconds",
+            "service_period_seconds"
           ],
           "additionalProperties": false
         },

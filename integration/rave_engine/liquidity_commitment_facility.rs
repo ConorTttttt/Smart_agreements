@@ -22,7 +22,7 @@ fn terms() -> Value {
     json!({"provider":agent(1).to_string(),"borrower":agent(2).to_string(),
         "executor":agent(94).to_string(),"capacity_minor":10000000,
         "commitment_bps":100,"borrowing_bps":600,"duration_seconds":YEAR,
-        "start_timestamp":time(0).to_string()})
+        "start_timestamp":time(0).to_string(),"service_period_seconds":0})
 }
 fn command_record(author: u8, seq: u32, command: &Value) -> Record {
     let tag = ParkedData {ct_role_id:"borrower_withdrawer".into(),amount:None,
@@ -65,10 +65,11 @@ fn input(op:&str,prev:Value,provider:Vec<Value>,payment:Vec<Value>,commands:Vec<
         "consumed_inputs":{"provider_spender_allocations":provider,
             "borrower_spender_allocations":payment,"borrower_withdrawer":commands}})
 }
-fn run(input:&Value,t:i64)->ExternResult<Value> {
+fn run(input:&Value,t:i64)->ExternResult<Value> { run_at(input,time(t)) }
+fn run_at(input:&Value,at:Timestamp)->ExternResult<Value> {
     let script=shipped_template(TEMPLATE);
     let result=RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
-        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:time(t)}))?;
+        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:at}))?;
     Ok(serde_json::to_value(result.output).unwrap())
 }
 fn checked(input:&Value,t:i64)->Value {
@@ -150,4 +151,100 @@ fn facility_rejects_source_mismatch_missing_predecessor_and_bad_state() {
     a["carryover"]["fees_paid_total"]=json!(20_000_001);
     let i=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
     assert!(run(&i,1).is_err());
+}
+
+fn with_terms(mut i:Value, terms:&Value)->Value {
+    i["inputs"]["terms"]["data"]=terms.clone();
+    i
+}
+fn activation_for(terms:&Value, at:Timestamp)->Value {
+    let money=spend(1,1,"100000");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=terms.clone();
+    let request=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"100000")],
+        vec![],vec![command_input(&request,c)]),terms);
+    mock_records(vec![money,request]);
+    run_at(&i,at).expect("activation")
+}
+#[test]
+fn facility_subsecond_draw_repay_preserves_exact_numerator() {
+    let a=activate();
+    let c=cmd("draw",1,10_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=run_at(&i,Timestamp::from_micros(START+100)).expect("subsecond draw");
+    let money=spend(2,4,"100000");
+    let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"100000")],vec![]);
+    mock_records(vec![money]);
+    let out=run_at(&i,Timestamp::from_micros(START+900000)).expect("subsecond repayment");
+    let s=&out["carryover"];
+    let total=(s["fees"].as_i64().unwrap()+s["fees_paid_total"].as_i64().unwrap()) as i128 *315_360_000_000_000_000i128
+        +s["remainder"].as_i64().unwrap() as i128*1_000_000+s["remainder_us"].as_i64().unwrap() as i128;
+    assert_eq!(total,1_000_000_000i128*100+6_000_000_000i128*899900);
+    assert_eq!(s["principal"],0);
+}
+#[test]
+fn facility_timestamp_fraction_rollover_and_maturity() {
+    let mut t=terms();
+    t["start_timestamp"]=json!(Timestamp::from_micros(START+900000).to_string());
+    let a=activation_for(&t,Timestamp::from_micros(START+900000));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let out=run_at(&i,Timestamp::from_micros(START+1_100_000)).expect("fraction rollover");
+    assert_eq!(out["computed_values"]["elapsed_microseconds"],200000);
+}
+#[test]
+fn facility_service_arrears_suspend_and_repayment_cures() {
+    let mut t=terms();
+    t["service_period_seconds"]=json!(2_592_000);
+    let a=activation_for(&t,time(0));
+    let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
+    let b=checked(&i,2_592_000);
+    assert_eq!(b["computed_values"]["service_arrears_minor"],8219);
+    assert_eq!(b["computed_values"]["drawable_minor"],0);
+    let mut c=cmd("draw",2,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,3,&c);
+    let i=with_terms(input("draw",prev(31,&b),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let e=run(&i,2_592_000).expect_err("arrears must suspend draws");
+    assert!(format!("{e:?}").contains("fee servicing arrears"),"{e:?}");
+    let money=spend(2,4,"82.19");
+    let i=with_terms(input("repay",prev(31,&b),vec![],vec![allocation(&money,"82.19")],vec![]),&t);
+    mock_records(vec![money]);
+    let d=checked(&i,2_592_000);
+    assert_eq!(d["computed_values"]["service_arrears_minor"],0);
+    assert_eq!(d["computed_values"]["drawable_minor"],10_000_000);
+    let mut c=cmd("draw",3,100,YEAR);
+    c["terms"]=t.clone();
+    let req=command_record(2,5,&c);
+    let i=with_terms(input("draw",prev(32,&d),vec![],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![req]);
+    let out=checked(&i,2_592_000);
+    assert_eq!(out["carryover"]["principal"],100);
+}
+
+#[test]
+fn facility_checkpoint_maturity_then_overdue_repay() {
+    let a=activate();
+    let c=cmd("draw",1,4_000_000,60);
+    let req=command_record(2,3,&c);
+    let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let b=checked(&i,0);
+    let i=input("checkpoint",prev(31,&b),vec![],vec![],vec![]);
+    let c=checked(&i,YEAR);
+    assert_eq!(c["carryover"]["status"],"overdue");
+    assert_eq!(c["carryover"]["principal"],4_000_000);
+    assert_eq!(c["carryover"]["fees"],300_000);
+    assert_eq!(c["unyt_allocation"][0]["amounts"]["0"],"60000");
+    assert!(c["locked"].is_null());
+    let money=spend(2,4,"43000");
+    let i=input("repay",prev(32,&c),vec![],vec![allocation(&money,"43000")],vec![]);
+    mock_records(vec![money]);
+    let d=checked(&i,YEAR+1);
+    assert_eq!(d["carryover"]["status"],"closed");
+    assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"43000");
+    assert_eq!(d["carryover"]["fees_paid_total"],300_000);
 }

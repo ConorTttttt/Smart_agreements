@@ -1,13 +1,31 @@
-# Native RAVE and conductor validation
+# Native RAVE and conductor validation — v0.3.0
 
-Target Unyt v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913. This is a test fixture, **not yet compiled or executed**.
+Target: Unyt v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913.
 
-1. Copy the facility directory into the app checkout's `smart_agreement_library/library/`.
-2. Copy `integration/rave_engine/liquidity_commitment_facility.rs` into `crates/rave_engine/src/rhai_engine/tests/`.
-3. Append `pub mod liquidity_commitment_facility;` to that directory's existing `mod.rs`.
-4. Run `nix develop -c cargo test -p rave_engine liquidity_commitment_facility -- --nocapture` (use the checkout's normal toolchain and environment). Fix any compile errors before relying on results.
-5. Follow the existing lockbox/parked-spend sweettests for actual multi-agent full-arc conductor tests. Include the genesis, drawn, fully repaid, overdue, and closed paths; compare payer and receiver ledgers, allocations, collected deposits and reserved funds at every step. Test a source-only activation and replenishment, mixed lock/parked funds with refunds, no remaining lock, and reclaim after closure. The native fixture mocks host records and does not exercise integrity rules or WASM.
+**These Rust fixtures have been authored against the pinned source but are not yet compiled or executed. Do not use a funded production network before passing native and WASM conductor tests.**
 
-Python reference: `python -m unittest discover -s tests -v` — 20 tests passed locally, including 100 seeded 40-step paths and active/overdue/maturity refunds. The committed Python blobs match the locally tested bytes. No Rust/Holonix toolchain was available in the review environment.
+Use a fresh checkout or back up any previous facility files. Initialise the upstream submodules before copying. From this repository's root:
 
-Residual time precision: accrual is measured at whole-second ticks from the fixed origin. Intra-tick draw/repay cycles are not charged for fractional ticks, so a high-frequency adversary could exploit tick quantisation. No claim of exact subsecond accounting; constrain use to a human/normal transaction cadence, or add separately audited microsecond accrual or a minimum draw dwell interval before exposing this to automated high-frequency agents. The native engine timestamp tolerance can also allow expiry execution slightly after the recorded deadline; test the action-time boundary.
+```bash
+python3 -m unittest discover -s tests -v
+APP=/absolute/path/to/unyt-app
+git -C "$APP" rev-parse HEAD
+# Confirm output is 5df508cf45b305ff94bf37577b9fc22d78cdf913.
+# The following installer refuses to replace conflicting files.
+python3 integration/install.py "$APP"
+cd "$APP"
+nix develop -c cargo test -p rave_engine liquidity_commitment_facility -- --nocapture
+nix develop -c make test-full-debug TEST=liquidity_commitment_facility_lifecycle_full_arc
+```
+
+Inside an already-entered Holonix shell, omit `nix develop -c`. The full-arc fixture waits until a 180-second real contractual maturity and uses zero facility rates and explicitly zero network fees. The native fixture exercises nonzero rates and injected timestamps, including fractional timestamps, arrears cure, and maturity followed by overdue settlement. The full-arc fixture uses real parked balance spends, consumed commands, actual receipts and ledger balances; it is not a replacement for a security adversarial test suite.
+
+Python reference tests: 18 new v0.3 tests passed locally (including 20,000 seeded split-arithmetic comparisons); the prior 20 v0.2 reference tests are retained. New Python file blobs match the tested bytes. The reference tests do not run Rhai, validate zome integrity or prove host timestamp accuracy.
+
+Outstanding acceptance gates:
+- Native fixture compilation and script execution, including actual Rhai integer width.
+- Real full-arc fixture: source-only initial hold/replenishment, mixed locked/parked payouts, two different recipients, receipt settlement, closed rejection.
+- Separate adversarial conductor tests: wrong role/agent, replay and competing successor, parked link lifecycle and stale requests, unauthorised input substitution, actual host clock tolerance, global/lane unit identity changes, network fees, zero-arc where appropriate, and reclaim/recovery. Verify error reasons, not just that a call failed.
+- Independent review of the recovery design before changing engine semantics. Do not permit migration of prior funded states.
+
+If a test fails, capture the first compiler or runtime error and the pinned commit; do not simply relax assertions to get a green run.

@@ -10,3 +10,7 @@ Target: Unyt [v1.0.3](https://github.com/unytco/unyt-app/releases/tag/v1.0.3), `
 - `python3 tests/test_accounting_model.py` runs the independent arithmetic model; see `VALIDATION.md` for its scope.
 
 The code is based on the supplied consolidated review, not a new audit of all Unyt validation paths. Read the template README for fixed-term semantics, precision requirements, and authorised executor/liveness assumptions.
+
+## Liquidity commitment facility v0.3.0
+
+See [the facility README](library/liquidity_commitment_facility/README.md), [integration and validation](integration/README.md), and [recovery design](integration/ENGINE_RECOVERY.md). This branch adds an integration candidate, not a tested production deployment.

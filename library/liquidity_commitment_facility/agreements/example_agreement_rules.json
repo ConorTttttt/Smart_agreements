@@ -1,5 +1,5 @@
 {
-  "title": "Liquidity Commitment Facility v0.2.0 — example only",
+  "title": "Liquidity Commitment Facility v0.3.0 — example only",
   "input_rules": [
     {
       "name": "provider_spender_allocations",
@@ -30,7 +30,8 @@
           "commitment_bps": 100,
           "borrowing_bps": 600,
           "start_timestamp": "2027-01-01T00:00:00Z",
-          "duration_seconds": 31536000
+          "duration_seconds": 31536000,
+          "service_period_seconds": 2592000
         }
       }
     },
