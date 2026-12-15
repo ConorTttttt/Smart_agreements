@@ -1,5 +1,5 @@
 {
-  "title": "Liquidity Commitment Facility v0.3.0 — example only",
+  "title": "Liquidity Commitment Facility v0.4.0 — example only",
   "input_rules": [
     {
       "name": "provider_spender_allocations",

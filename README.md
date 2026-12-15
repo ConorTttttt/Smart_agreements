@@ -14,3 +14,7 @@ The code is based on the supplied consolidated review, not a new audit of all Un
 ## Liquidity commitment facility v0.3.0
 
 See [the facility README](library/liquidity_commitment_facility/README.md), [integration and validation](integration/README.md), and [recovery design](integration/ENGINE_RECOVERY.md). This branch adds an integration candidate, not a tested production deployment.
+
+## Liquidity facility v0.4.0 remediation candidate
+
+**Production blocked.** Read [the audit disposition and release gates](integration/REMEDIATION_V04.md). Earlier notes and reference-test counts are historical. New state format; do not migrate a funded agreement.

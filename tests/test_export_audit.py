@@ -21,12 +21,12 @@ class ExportAudit(unittest.TestCase):
             (self.d / (name + '.json')).write_text('{"type":"object"}')
         self.t = terms()
         self.ct_id, self.sa_id = key(41, 4), key(41, 5)
-        self.sa = normal_agreement(build(self.t, self.ct_id, self.example))
+        self.sa = normal_agreement(build(self.t, self.ct_id, self.example, allow_past=True))
         self.sa.update(id=self.sa_id, fulfilled=False)
         self.ct = expected_template(self.ct_id, self.d)
 
     def verify(self):
-        audit(self.t, self.ct_id, self.sa_id, self.sa, self.ct, self.d)
+        audit(self.t, self.ct_id, self.sa_id, self.sa, self.ct, self.d, allow_past=True)
 
     def test_canonical_engine_export(self):
         self.verify()
@@ -75,7 +75,22 @@ class ExportAudit(unittest.TestCase):
         self.assertEqual(msgpack_string('é'),[0xa2,0xc3,0xa9])
 
     def test_existing_preflight_comparison(self):
-        expected = build(self.t, self.ct_id, self.example)
+        expected = build(self.t, self.ct_id, self.example, allow_past=True)
         compare(expected, self.sa)
         self.sa['input_rules'][3]['instruction']['Fixed']['capacity_minor'] = 10000000.0
         with self.assertRaises(ValueError): compare(expected, self.sa)
+
+    def test_unexpected_export_keys(self):
+        self.ct['unexpected_option']=True
+        with self.assertRaisesRegex(ValueError,'unexpected record keys'): self.verify()
+        del self.ct['unexpected_option']
+        self.sa['unexpected_option']=True
+        with self.assertRaisesRegex(ValueError,'unexpected record keys'): self.verify()
+
+    def test_title_mismatch(self):
+        self.ct['title']='not the reviewed title'
+        with self.assertRaisesRegex(ValueError,'title'): self.verify()
+
+    def test_crlf_refused(self):
+        (self.d / 'execution_code.rhai').write_bytes(b'return #{};\r\n')
+        with self.assertRaisesRegex(ValueError,'LF line endings'): self.verify()

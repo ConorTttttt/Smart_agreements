@@ -3,7 +3,7 @@
 //! Host records are mocked; the actual Rhai script, engine and schema validator are used.
 use super::{parked_spend, shipped_template, shipped_template_file, zome_info};
 use crate::json_schema_validator::{validate_json_schema, validate_rave_inputs};
-use crate::rhai_engine::{PresetVariables, RhaiEngine};
+use crate::rhai_engine::{PresetVariables, RhaiEngine, RhaiEngineOutput};
 use crate::types::{LinkTypes, UnitMap};
 use crate::types::entries::rave::parked_link::ParkedData;
 use ::hdk::hdk::set_hdk;
@@ -67,19 +67,22 @@ fn input(op:&str,prev:Value,provider:Vec<Value>,payment:Vec<Value>,commands:Vec<
 }
 fn run(input:&Value,t:i64)->ExternResult<Value> { run_at(input,time(t)) }
 fn run_at(input:&Value,at:Timestamp)->ExternResult<Value> {
-    let script=shipped_template(TEMPLATE);
-    let result=RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
-        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:at}))?;
-    Ok(serde_json::to_value(result.output).unwrap())
+    Ok(serde_json::to_value(run_with_verdict_at(input,at)?.output).unwrap())
 }
-fn checked(input:&Value,t:i64)->Value {
+fn run_with_verdict_at(input:&Value,at:Timestamp)->ExternResult<RhaiEngineOutput> {
+    let script=shipped_template(TEMPLATE);
+    RhaiEngine::new().execute(input,rmp_serde::to_vec(&script).unwrap(),
+        Some(PresetVariables{ea_id:hash(90),executor:agent(94),executed_timestamp:at}))
+}
+fn checked(input:&Value,t:i64)->Value { checked_at(input,time(t)) }
+fn checked_at(input:&Value,at:Timestamp)->Value {
     let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"runtime_input_signature.json")).unwrap();
     validate_rave_inputs(&signature,input).expect("runtime schema");
-    let out=run(input,t).expect("Rhai engine execution");
+    let result=run_with_verdict_at(input,at).expect("Rhai engine execution");
+    assert!(result.rejected_links.is_empty() && result.redacted_links.is_empty());
+    let out=serde_json::to_value(result.output).unwrap();
     let signature:Value=serde_json::from_str(&shipped_template_file(TEMPLATE,"output_signature.json")).unwrap();
-    for key in ["computed_values","carryover"] {
-        validate_json_schema(&signature["properties"][key],&out[key]).expect("output sub-schema");
-    }
+    validate_json_schema(&signature,&out).expect("full serialized output schema");
     out
 }
 fn prev(seed:u8,out:&Value)->Value {json!({"id":hash(seed).to_string(),"output":out})}
@@ -165,7 +168,7 @@ fn activation_for(terms:&Value, at:Timestamp)->Value {
     let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"100000")],
         vec![],vec![command_input(&request,c)]),terms);
     mock_records(vec![money,request]);
-    run_at(&i,at).expect("activation")
+    checked_at(&i,at)
 }
 #[test]
 fn facility_subsecond_draw_repay_preserves_exact_numerator() {
@@ -174,11 +177,11 @@ fn facility_subsecond_draw_repay_preserves_exact_numerator() {
     let req=command_record(2,3,&c);
     let i=input("draw",prev(30,&a),vec![],vec![],vec![command_input(&req,c)]);
     mock_records(vec![req]);
-    let b=run_at(&i,Timestamp::from_micros(START+100)).expect("subsecond draw");
+    let b=checked_at(&i,Timestamp::from_micros(START+100));
     let money=spend(2,4,"100000");
     let i=input("repay",prev(31,&b),vec![],vec![allocation(&money,"100000")],vec![]);
     mock_records(vec![money]);
-    let out=run_at(&i,Timestamp::from_micros(START+900000)).expect("subsecond repayment");
+    let out=checked_at(&i,Timestamp::from_micros(START+900000));
     let s=&out["carryover"];
     let total=(s["fees"].as_i64().unwrap()+s["fees_paid_total"].as_i64().unwrap()) as i128 *315_360_000_000_000_000i128
         +s["remainder"].as_i64().unwrap() as i128*1_000_000+s["remainder_us"].as_i64().unwrap() as i128;
@@ -191,7 +194,7 @@ fn facility_timestamp_fraction_rollover_and_maturity() {
     t["start_timestamp"]=json!(Timestamp::from_micros(START+900000).to_string());
     let a=activation_for(&t,Timestamp::from_micros(START+900000));
     let i=with_terms(input("checkpoint",prev(30,&a),vec![],vec![],vec![]),&t);
-    let out=run_at(&i,Timestamp::from_micros(START+1_100_000)).expect("fraction rollover");
+    let out=checked_at(&i,Timestamp::from_micros(START+1_100_000));
     assert_eq!(out["computed_values"]["elapsed_microseconds"],200000);
 }
 #[test]
@@ -203,7 +206,7 @@ fn facility_service_arrears_suspend_and_repayment_cures() {
     let b=checked(&i,2_592_000);
     assert_eq!(b["computed_values"]["service_arrears_minor"],8219);
     assert_eq!(b["computed_values"]["drawable_minor"],0);
-    let mut c=cmd("draw",2,100,YEAR);
+    let mut c=cmd("draw",1,100,YEAR);
     c["terms"]=t.clone();
     let req=command_record(2,3,&c);
     let i=with_terms(input("draw",prev(31,&b),vec![],vec![],vec![command_input(&req,c)]),&t);
@@ -216,7 +219,7 @@ fn facility_service_arrears_suspend_and_repayment_cures() {
     let d=checked(&i,2_592_000);
     assert_eq!(d["computed_values"]["service_arrears_minor"],0);
     assert_eq!(d["computed_values"]["drawable_minor"],10_000_000);
-    let mut c=cmd("draw",3,100,YEAR);
+    let mut c=cmd("draw",2,100,YEAR);
     c["terms"]=t.clone();
     let req=command_record(2,5,&c);
     let i=with_terms(input("draw",prev(32,&d),vec![],vec![],vec![command_input(&req,c)]),&t);
@@ -345,7 +348,7 @@ fn facility_maximum_valid_spend_batch_runs_under_default_budget() {
 }
 
 #[test]
-fn facility_maximum_contractual_fee_and_full_refund_boundary() {
+fn facility_maximum_contractual_fee_exact_payment() {
     let mut t=terms();
     t["capacity_minor"]=json!(100_000_000);
     t["commitment_bps"]=json!(2000);
@@ -371,4 +374,107 @@ fn facility_maximum_contractual_fee_and_full_refund_boundary() {
     assert_eq!(d["computed_values"]["fees_paid_total_minor"],20_000_000);
     assert_eq!(d["unyt_allocation"][0]["amounts"]["0"],"1200000");
     assert_eq!(d["computed_values"]["refunded_minor"],0);
+}
+
+#[test]
+fn facility_map_len_property_is_not_a_unit_count() {
+    let a=activate();
+    let money=spend(2,4,"1");
+    let mut bad=allocation(&money,"1");
+    bad["data"]["amount"]=json!({"0":"1","1":"1","len":1});
+    let i=input("repay",prev(30,&a),vec![],vec![bad],vec![]);
+    mock_records(vec![money]);
+    refused(&i,1,"base unit only");
+    let mut corrupt=a.clone();
+    corrupt["locked"]=json!({"0":"100000","1":"1","len":1});
+    refused(&input("checkpoint",prev(30,&corrupt),vec![],vec![],vec![]),1,"bad prior lock");
+}
+
+#[test]
+fn facility_checkpoint_rejects_unselected_links_without_changing_output() {
+    let a=activate();
+    let stray=spend(1,4,"0.01");
+    let payment=spend(2,5,"1");
+    let c=cmd("draw",0,100,60);
+    let req=command_record(2,6,&c);
+    let i=input("checkpoint",prev(30,&a),vec![allocation(&stray,"0.01")],
+        vec![allocation(&payment,"1")],vec![command_input(&req,c)]);
+    mock_records(vec![stray,payment,req]);
+    let first=run_with_verdict_at(&i,time(1)).expect("filter unselected links");
+    assert_eq!(first.rejected_links.len(),3);
+    assert!(first.redacted_links.is_empty());
+    let filtered=input("checkpoint",prev(30,&a),vec![],vec![],vec![]);
+    let second=run_with_verdict_at(&filtered,time(1)).expect("integrity replay");
+    assert!(second.rejected_links.is_empty());
+    assert_eq!(first.output,second.output);
+    assert_eq!(serde_json::to_value(second.output).unwrap(),checked(&filtered,1));
+}
+
+#[test]
+fn facility_full_refund_at_zero_debt() {
+    let a=activate();
+    let money=spend(2,4,"1200000");
+    let i=input("repay",prev(30,&a),vec![],vec![allocation(&money,"1200000")],vec![]);
+    mock_records(vec![money]);
+    let out=checked(&i,0);
+    assert_eq!(out["computed_values"]["refunded_minor"],120_000_000);
+    assert_eq!(out["locked"]["0"],"100000");
+    assert_eq!(out["unyt_allocation"][0]["amounts"]["0"],"1200000");
+}
+
+#[test]
+fn facility_role_descriptor_matches_pinned_parser() {
+    use crate::types::entries::code_template::{AgreementDefInput,PossibleParkedLinks};
+    let sig:AgreementDefInput=serde_json::from_str(&shipped_template_file(TEMPLATE,"agreement_definition_input.json")).unwrap();
+    let roles=sig.get_expected_roles().expect("role descriptor");
+    assert_eq!(roles.len(),3);
+    assert_eq!(roles[0].id,"provider_spender");
+    assert_eq!(roles[1].id,"borrower_spender");
+    assert_eq!(roles[2].id,"borrower_withdrawer");
+    assert_eq!(roles[0].parked_link_type,PossibleParkedLinks::ParkedSpendBalance);
+    assert_eq!(roles[1].parked_link_type,PossibleParkedLinks::ParkedSpendBalance);
+    assert_eq!(roles[2].parked_link_type,PossibleParkedLinks::ParkedData(true));
+}
+
+#[test]
+fn facility_checkpoint_preserves_consent_generation() {
+    let a=activate();
+    let b=checked(&input("checkpoint",prev(30,&a),vec![],vec![],vec![]),1);
+    assert_eq!(b["computed_values"]["sequence"],2);
+    assert_eq!(b["computed_values"]["consent_sequence"],1);
+    let c=cmd("draw",1,100,60);
+    let req=command_record(2,5,&c);
+    let i=input("draw",prev(31,&b),vec![],vec![],vec![command_input(&req,c)]);
+    mock_records(vec![req]);
+    let d=checked(&i,1);
+    assert_eq!(d["computed_values"]["consent_sequence"],2);
+    let i=input("draw",prev(32,&d),vec![],vec![],vec![command_input(&command_record(2,5,&cmd("draw",1,100,60)),cmd("draw",1,100,60))]);
+    // The native mock isolates command-generation refusal; real link replay
+    // validation belongs to the conductor.
+    refused(&i,1,"stale or invalid command");
+}
+
+#[test]
+fn facility_service_boundary_prepayment_refund_is_documented() {
+    let mut t=terms();
+    t["capacity_minor"]=json!(10_000);
+    t["commitment_bps"]=json!(100);
+    t["borrowing_bps"]=json!(600);
+    t["service_period_seconds"]=json!(3_153_600);
+    let money=spend(1,1,"100");
+    let mut c=cmd("activate",0,0,60);
+    c["terms"]=t.clone();
+    let req=command_record(2,2,&c);
+    let i=with_terms(input("activate",Value::Null,vec![allocation(&money,"100")],vec![],vec![command_input(&req,c)]),&t);
+    mock_records(vec![money,req]);
+    let a=checked(&i,0);
+    let money=spend(2,3,"0.10");
+    let i=with_terms(input("repay",prev(30,&a),vec![],vec![allocation(&money,"0.10")],vec![]),&t);
+    mock_records(vec![money]);
+    let b=checked_at(&i,Timestamp::from_micros(START+3_153_600_000_000-1));
+    assert_eq!(b["computed_values"]["fees_paid_minor"],9);
+    assert_eq!(b["computed_values"]["refunded_minor"],1);
+    let i=with_terms(input("checkpoint",prev(31,&b),vec![],vec![],vec![]),&t);
+    let d=checked(&i,3_153_600);
+    assert_eq!(d["computed_values"]["service_arrears_minor"],1);
 }

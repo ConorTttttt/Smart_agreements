@@ -53,7 +53,7 @@ async fn balance(who:&UnytAgent)->Result<String> {
 }
 async fn create_facility(executor:&UnytAgent,provider:&UnytAgent,borrower:&UnytAgent,terms:&Value)->Result<ActionHash> {
     let mut ct:CodeTemplate=RaveTemplate::load("liquidity_commitment_facility")?.into();
-    ct.version=semver::Version::new(0,3,0);
+    ct.version=semver::Version::new(0,4,0);
     let ct_id=executor.create_code_template(ct).await?.expect();
     let roles=serde_json::from_value(json!([
         {"ct_role_id":"provider_spender","display_name":"Provider","description":"Funds reserve","qualification":{"Authorized":[provider.pubkey.to_string()]}},
@@ -69,7 +69,7 @@ async fn create_facility(executor:&UnytAgent,provider:&UnytAgent,borrower:&UnytA
         {"name":"operation","instruction":{"ExecutorProvided":null}}
     ]))?;
     let agreement=SmartAgreement{
-        title:"Liquidity facility conductor regression".into(),version:semver::Version::new(0,3,0),
+        title:"Liquidity facility conductor regression".into(),version:semver::Version::new(0,4,0),
         code_template_id:ct_id,input_rules,roles,
         executor_rules:ExecutorRules::AuthorizedExecutor(executor.pubkey.clone().into()),
         tags:vec![],permissions:serde_json::from_value(json!({"Default":null}))?
@@ -101,7 +101,7 @@ async fn liquidity_commitment_facility_lifecycle_full_arc()->Result<()> {
 
     // Zero rates isolate real ledger conservation from wall-clock variation.
     // Nonzero fee/time boundaries are covered by the native engine fixture.
-    let start=clock_us();
+    let start=clock_us()-5_000_000;
     let duration=180i64;
     let deadline=Timestamp::from_micros(start+duration*1_000_000).to_string();
     let terms=json!({
@@ -120,16 +120,22 @@ async fn liquidity_commitment_facility_lifecycle_full_arc()->Result<()> {
     assert_eq!(locked(&a),"1000");assert_eq!(state(&a)["principal"],0);
     assert_eq!(balance(provider).await?,"0");
 
-    command(borrower,executor,&ea,&terms,"draw",1,40000,&deadline).await?;
+    command(borrower,executor,&ea,&terms,"draw",1,40001,&deadline).await?;
     env.await_consistency().await?;
+    // Aggregate collection sees the pending draw, which a checkpoint must
+    // leave parked without consuming or invalidating its consent generation.
+    let (cp,_)=run(executor,&ea,json!({"operation":"checkpoint"})).await?;
+    env.await_consistency().await?;
+    assert_eq!(locked(&cp),"1000");
+    assert_eq!(state(&cp)["consent_seq"],1);
     let (b,h)=run(executor,&ea,json!({"operation":"draw"})).await?;
     env.await_consistency().await?;
-    assert_eq!(locked(&b),"600");assert_eq!(paid(&b,borrower),"400");
+    assert_eq!(locked(&b),"599.99");assert_eq!(paid(&b,borrower),"400.01");
     borrower.create_receipt_from_rave(&h).await?.expect();
     env.await_consistency().await?;
-    assert_eq!(balance(borrower).await?,"500");
+    assert_eq!(balance(borrower).await?,"500.01");
 
-    park(borrower,executor,&ea,"borrower_spender","200").await?;
+    park(borrower,executor,&ea,"borrower_spender","200.01").await?;
     env.await_consistency().await?;
     let (c,_)=run(executor,&ea,json!({"operation":"repay"})).await?;
     env.await_consistency().await?;
@@ -147,6 +153,9 @@ async fn liquidity_commitment_facility_lifecycle_full_arc()->Result<()> {
 
     // A repayment crosses maturity, paying both the prior reserve and principal
     // to the provider, with an excess refund to the borrower in the same RAVE.
+    // Deliberately stale consent remains parked, but cannot jam repayment.
+    command(borrower,executor,&ea,&terms,"draw",1,100,&deadline).await?;
+    env.await_consistency().await?;
     let remaining=(start+duration*1_000_000-clock_us()).max(0);
     tokio::time::sleep(Duration::from_micros((remaining+1_000_000) as u64)).await;
     park(borrower,executor,&ea,"borrower_spender","350").await?;

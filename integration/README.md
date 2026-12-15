@@ -1,4 +1,4 @@
-# Native RAVE and conductor validation — v0.3.0
+# Native RAVE and conductor validation — v0.4.0 candidate
 
 Target: Unyt v1.0.3, commit 5df508cf45b305ff94bf37577b9fc22d78cdf913.
 
@@ -29,3 +29,7 @@ Outstanding acceptance gates:
 - Independent review of the recovery design before changing engine semantics. Do not permit migration of prior funded states.
 
 If a test fails, capture the first compiler or runtime error and the pinned commit; do not simply relax assertions to get a green run.
+
+## v0.4 gate
+
+Historical Python counts above describe v0.3 reference tests, not runtime evidence. See REMEDIATION_V04.md. Use a clean pinned checkout and exact library submodule; run install.py --check before installation. No funded deployment; all new native and conductor fixtures must actually compile and run.

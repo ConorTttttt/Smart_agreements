@@ -16,7 +16,7 @@
             "properties": {
               "0": {
                 "type": "string",
-                "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+                "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2}0{0,16})?$"
               }
             },
             "additionalProperties": false
@@ -43,11 +43,14 @@
       "maxItems": 2
     },
     "locked": {
-      "type": "object",
+      "type": [
+        "object",
+        "null"
+      ],
       "properties": {
         "0": {
           "type": "string",
-          "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+          "pattern": "^[0-9]{1,7}(\\.[0-9]{1,2}0{0,16})?$"
         }
       },
       "additionalProperties": false,
@@ -59,7 +62,7 @@
       "type": "object",
       "properties": {
         "state_version": {
-          "const": 3
+          "const": 4
         },
         "agreement": {
           "type": "string",
@@ -190,6 +193,11 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 31536000000000
+        },
+        "consent_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
         }
       },
       "required": [
@@ -207,7 +215,8 @@
         "last_elapsed_us",
         "remainder_us",
         "service_due_total",
-        "service_boundary_us"
+        "service_boundary_us",
+        "consent_seq"
       ],
       "additionalProperties": false
     },
@@ -311,6 +320,11 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 100000000
+        },
+        "consent_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
         }
       },
       "required": [
@@ -332,9 +346,13 @@
         "service_arrears_minor",
         "service_boundary_us",
         "elapsed_microseconds",
-        "drawable_minor"
+        "drawable_minor",
+        "consent_sequence"
       ],
       "additionalProperties": false
+    },
+    "credit_limit": {
+      "type": "null"
     }
   },
   "required": [

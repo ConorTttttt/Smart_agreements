@@ -1,4 +1,4 @@
-/// Subject: Fully funded revolving liquidity facility, base unit 0, v0.3.0.
+/// Subject: Fully funded revolving liquidity facility, base unit 0, v0.4.0.
 /// Inputs: fixed terms; predecessor (GetPreviousExecution); provider and borrower
 /// balance spends; borrower commands (consumed ParkedData); executor operation.
 /// Summary: Reserve the entire commitment; accrue simple ACT/365 charges on
@@ -41,14 +41,37 @@ fn amount(n) {
     whole + "." + f.to_string()
 }
 fn unitmap(n) { if n == 0 { return #{}; } #{"0": amount(n)} }
+fn exact_keys(m, keys) {
+    if type_of(m) != "map" || m.len() != keys.len { return false; }
+    for key in keys { if !m.contains(key) { return false; } }
+    true
+}
+fn terms_shape(t) {
+    exact_keys(t, ["provider","borrower","executor","capacity_minor",
+        "duration_seconds","commitment_bps","borrowing_bps","start_timestamp","service_period_seconds"])
+}
+fn nonempty_string(x) { type_of(x) == "string" && x.len > 0 && x.len <= 128 }
+// Rejected links are retained, not consumed or redacted. The coordinator
+// recollects only used links; integrity reruns on that smaller input set.
+fn leave_parked(entries, rejected) {
+    check(type_of(entries) == "array", "invalid unselected input batch");
+    for item in entries {
+        check(type_of(item) == "map" && item.contains("link_hash") &&
+            nonempty_string(item.link_hash), "invalid unselected link");
+        rejected.push(#{hash: item.link_hash, reason: "not selected for this facility operation"});
+    }
+    rejected
+}
 fn parked(entries, owner) {
     let total = 0;
     let sources = [];
     check(type_of(entries) == "array" && entries.len <= 32, "invalid spend batch");
     for item in entries {
+        check(type_of(item) == "map" && item.contains("data") && item.contains("link_hash"), "invalid spend entry");
         let d = item.data;
-        check(d.amount.len == 1 && d.amount.contains("0"), "base unit only");
-        check(type_of(item.link_hash) == "string" && d.source == item.link_hash, "spend source mismatch");
+        check(exact_keys(d, ["amount","source"]), "invalid spend data");
+        check(type_of(d.amount) == "map" && d.amount.len() == 1 && d.amount.contains("0"), "base unit only");
+        check(nonempty_string(item.link_hash) && d.source == item.link_hash, "spend source mismatch");
         check(get_spend_links_author(item.link_hash) == owner, "wrong spend owner");
         let n = minor(d.amount["0"]);
         check(n > 0, "zero spend");
@@ -59,8 +82,9 @@ fn parked(entries, owner) {
     }
     #{total: total, sources: sources}
 }
-// Compare only the agreed fields; schemas forbid additional fields.
+// Independently require the exact agreed field set.
 fn same_terms(a, b) {
+    terms_shape(a) && terms_shape(b) &&
     a.provider == b.provider && a.borrower == b.borrower &&
     a.executor == b.executor && a.capacity_minor == b.capacity_minor &&
     a.duration_seconds == b.duration_seconds &&
@@ -69,9 +93,11 @@ fn same_terms(a, b) {
 }
 fn bounded_int(n, lo, hi) { type_of(n) == "i64" && n >= lo && n <= hi }
 fn command(entry, borrower, now, seq, op, terms) {
-    check(type_of(entry.link_hash) == "string", "command link required");
+    check(type_of(entry) == "map" && entry.contains("link_hash") && entry.contains("data") &&
+        nonempty_string(entry.link_hash), "command link required");
     check(get_spend_links_author(entry.link_hash) == borrower, "wrong command author");
     let c = entry.data;
+    check(exact_keys(c, ["operation","expected_seq","amount_minor","valid_until","terms"]), "invalid command fields");
     check(c.operation == op && bounded_int(c.expected_seq, 0, 2147483646) && c.expected_seq == seq, "stale or invalid command");
     check(type_of(c.valid_until) == "string" && is_before(now, c.valid_until), "expired command");
     check(same_terms(c.terms, terms), "command terms mismatch");
@@ -128,6 +154,9 @@ fn accrue(s, rate, dt_us, den) {
 check(type_of(1) == "i64", "facility requires 64-bit Rhai integers");
 let DEN = 315360000000; // 365*86400*10000
 let terms = inputs.terms.data;
+check(terms_shape(terms), "invalid terms fields");
+check(nonempty_string(terms.provider) && nonempty_string(terms.borrower) &&
+    nonempty_string(terms.executor) && nonempty_string(terms.start_timestamp), "invalid terms strings");
 let cap = terms.capacity_minor;
 let term = terms.duration_seconds;
 let cr = terms.commitment_bps;
@@ -136,6 +165,7 @@ check(type_of(cap) == "i64" && cap > 0 && cap <= 100000000, "invalid capacity");
 check(type_of(term) == "i64" && term > 0 && term <= 31536000, "invalid duration");
 check(type_of(cr) == "i64" && type_of(br) == "i64" && cr >= 0 && br >= cr && br <= 2000, "invalid rates");
 check(terms.provider != terms.borrower, "distinct parties required");
+check(terms.executor != terms.provider && terms.executor != terms.borrower, "independent executor required");
 check(executor_pub_key == terms.executor, "wrong executor");
 let service = terms.service_period_seconds;
 check(bounded_int(service, 0, term) && (service == 0 || service >= 60), "invalid servicing period");
@@ -145,32 +175,56 @@ let t = elapsed_us(start, now, term);
 let maturity = term * 1000000;
 let service_us = service * 1000000;
 let op = inputs.operation.data;
-let provider = parked(consumed_inputs.provider_spender_allocations, terms.provider);
-let payment = parked(consumed_inputs.borrower_spender_allocations, terms.borrower);
+check(op == "activate" || op == "draw" || op == "repay" || op == "checkpoint", "unsupported operation");
+let rejected = [];
+let funding_entries = consumed_inputs.provider_spender_allocations;
+let payment_entries = consumed_inputs.borrower_spender_allocations;
 let commands = consumed_inputs.borrower_withdrawer;
+if op != "activate" {
+    rejected = leave_parked(funding_entries, rejected);
+    funding_entries = [];
+}
+if op != "repay" {
+    rejected = leave_parked(payment_entries, rejected);
+    payment_entries = [];
+}
+if op == "repay" || op == "checkpoint" {
+    rejected = leave_parked(commands, rejected);
+    commands = [];
+}
+// Competing commands for activate/draw require explicit selection by the executor.
+let provider = parked(funding_entries, terms.provider);
+let payment = parked(payment_entries, terms.borrower);
 check(type_of(commands) == "array" && commands.len <= 1, "invalid command batch");
 check(type_of(inputs.previous_execution) == "map" && inputs.previous_execution.contains("data"), "previous execution input required");
 let prev = inputs.previous_execution.data;
 let max_fees = (cap * br + 9999) / 10000;
-let s = #{state_version: 3, agreement: ea_id, terms: terms, seq: 0, principal: 0, reserve: 0, fees: 0, fees_paid_total: 0, remainder: 0, remainder_us: 0, last_elapsed_us: 0, service_due_total: 0, service_boundary_us: 0, last_timestamp: now, status: "unfunded"};
+let s = #{state_version: 4, agreement: ea_id, terms: terms, seq: 0, consent_seq: 0, principal: 0, reserve: 0, fees: 0, fees_paid_total: 0, remainder: 0, remainder_us: 0, last_elapsed_us: 0, service_due_total: 0, service_boundary_us: 0, last_timestamp: now, status: "unfunded"};
 let old_source = ();
 if prev != () {
-    check(type_of(prev) == "map" && prev.contains("output") && type_of(prev.id) == "string", "invalid predecessor");
+    check(type_of(prev) == "map" && prev.contains("output") && prev.contains("id") &&
+        nonempty_string(prev.id) && type_of(prev.output) == "map" &&
+        prev.output.contains("carryover"), "invalid predecessor");
     s = prev.output.carryover;
-    check(type_of(s) == "map" && s.state_version == 3 && s.agreement == ea_id && same_terms(s.terms, terms), "incompatible predecessor or terms");
+    check(exact_keys(s, ["state_version","agreement","terms","seq","consent_seq","principal","reserve","fees",
+        "fees_paid_total","remainder","remainder_us","last_elapsed_us","service_due_total",
+        "service_boundary_us","last_timestamp","status"]) &&
+        s.state_version == 4 && s.agreement == ea_id && same_terms(s.terms, terms), "incompatible predecessor or terms");
     old_source = prev.id;
-    let lock = prev.output.locked ?? #{};
-    check(lock.len <= 1 && (lock.len == 0 || lock.contains("0")), "bad prior lock");
-    check(minor(lock["0"] ?? "0") == s.reserve, "prior lock mismatch");
+    let lock = if prev.output.contains("locked") && prev.output.locked != () { prev.output.locked } else { #{} };
+    check(type_of(lock) == "map" && lock.len() <= 1 && (lock.len() == 0 || lock.contains("0")), "bad prior lock");
+    let locked_amount = if lock.contains("0") { minor(lock["0"]) } else { 0 };
+    check(locked_amount == s.reserve, "prior lock mismatch");
+    check(nonempty_string(s.last_timestamp), "invalid predecessor timestamp");
     check(!is_before(now, s.last_timestamp), "time regression");
-    check(t >= s.last_elapsed_us, "elapsed regression");
     check(s.status != "closed", "facility closed");
-    check(bounded_int(s.seq, 1, 2147483646) && bounded_int(s.principal, 0, cap) &&
+    check(bounded_int(s.seq, 1, 2147483646) && bounded_int(s.consent_seq, 1, s.seq) && bounded_int(s.principal, 0, cap) &&
         bounded_int(s.reserve, 0, cap) && bounded_int(s.fees, 0, max_fees) &&
         bounded_int(s.fees_paid_total, 0, max_fees) && s.fees + s.fees_paid_total <= max_fees &&
         bounded_int(s.remainder, 0, DEN - 1) && bounded_int(s.remainder_us, 0, 999999) &&
         bounded_int(s.last_elapsed_us, 0, maturity) && bounded_int(s.service_due_total, 0, s.fees + s.fees_paid_total) &&
         bounded_int(s.service_boundary_us, 0, s.last_elapsed_us), "bad prior state");
+    check(t >= s.last_elapsed_us, "elapsed regression");
     check((service_us == 0 && s.service_boundary_us == 0 && s.service_due_total == 0) ||
         (service_us > 0 && s.service_boundary_us % service_us == 0), "invalid servicing state");
     check(s.last_elapsed_us == elapsed_us(start, seconds_before(s.last_timestamp, "0"), term), "prior elapsed mismatch");
@@ -225,7 +279,7 @@ if s.status == "unfunded" {
         check(s.status == "active" && t < maturity, "draw unavailable at maturity");
         check(payment.total == 0 && commands.len == 1, "one borrower draw consent required");
         check(s.fees_paid_total >= s.service_due_total, "fee servicing arrears: draw suspended");
-        let cmd = command(commands[0], terms.borrower, now, s.seq, "draw", terms);
+        let cmd = command(commands[0], terms.borrower, now, s.consent_seq, "draw", terms);
         draw = cmd.amount_minor;
         check(type_of(draw) == "i64" && draw > 0 && draw <= s.reserve, "draw exceeds available liquidity");
         s.principal += draw;
@@ -255,6 +309,9 @@ s.last_elapsed_us = t;
 s.last_timestamp = now;
 check(s.seq < 2147483647, "sequence exhausted");
 s.seq += 1;
+// Routine accrual/checkpoints do not invalidate a still-current borrower
+// command. Activation, draws and repayments advance the consent generation.
+if op != "checkpoint" { s.consent_seq += 1; }
 if s.status == "active" { check(s.reserve + s.principal == cap, "reserve invariant"); }
 else { check(s.reserve == 0, "mature facility cannot retain reserve"); }
 check(s.fees + s.fees_paid_total <= max_fees && s.principal >= 0 && s.principal <= cap && s.remainder >= 0 && s.remainder < DEN && s.remainder_us >= 0 && s.remainder_us < 1000000 && s.service_due_total <= s.fees + s.fees_paid_total, "post-state bounds");
@@ -269,7 +326,7 @@ if allocations.len == 0 && provider.total + payment.total > 0 {
     allocations.push(#{receiver: terms.provider, amounts: #{}, sources: sources});
 }
 let out = #{unyt_allocation: allocations, carryover: s, computed_values: #{
-    status: s.status, sequence: s.seq, principal_minor: s.principal,
+    status: s.status, sequence: s.seq, consent_sequence: s.consent_seq, principal_minor: s.principal,
     available_minor: s.reserve, fees_due_minor: s.fees, fee_remainder: s.remainder, fee_remainder_us: s.remainder_us,
     service_due_total_minor: s.service_due_total,
     service_arrears_minor: if s.service_due_total > s.fees_paid_total { s.service_due_total - s.fees_paid_total } else { 0 },
@@ -279,4 +336,4 @@ let out = #{unyt_allocation: allocations, carryover: s, computed_values: #{
     drawable_minor: if s.status == "active" && s.fees_paid_total >= s.service_due_total { s.reserve } else { 0 }
 }};
 if s.reserve > 0 { out.locked = unitmap(s.reserve); }
-return #{output: out};
+return #{output: out, rejected_links: rejected};
